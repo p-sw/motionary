@@ -74,12 +74,14 @@ export function getSettings(): Settings {
   // Keep built-in agents present even if an older settings file lacks them.
   const ids = new Set(merged.agents.map((a) => a.id));
   for (const a of DEFAULT_AGENTS) if (!ids.has(a.id)) merged.agents.push(a);
-  if (process.env.MOTIONARY_MOCK_AGENT) {
-    // Test hook: every agent id runs the bundled mock agent.
-    merged.agents = merged.agents.map((a) => ({ ...a, command: process.execPath, args: [process.env.MOTIONARY_MOCK_AGENT!], preferredModes: [] }));
-  }
   cached = merged;
   return merged;
+}
+
+/** The command actually launched for an agent. MOTIONARY_MOCK_AGENT (tests, offline demos) swaps in the mock agent. */
+export function runtimeAgent(a: AgentProvider): AgentProvider {
+  if (!process.env.MOTIONARY_MOCK_AGENT) return a;
+  return { ...a, command: process.execPath, args: [process.env.MOTIONARY_MOCK_AGENT], preferredModes: [] };
 }
 
 export function saveSettings(patch: Partial<Settings>): Settings {

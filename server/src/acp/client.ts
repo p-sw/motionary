@@ -143,7 +143,11 @@ export class AcpClient extends EventEmitter {
       // subscription sign-in, never an API-key method.
       const m = pickLoginMethod(this.init?.authMethods ?? []);
       if (!m) throw e;
-      await this.request('authenticate', { methodId: m.id });
+      try {
+        await this.request('authenticate', { methodId: m.id });
+      } catch (err: any) {
+        throw new AuthRequiredError(`${m.name ?? m.id} 로그인이 필요합니다: ${err?.message ?? err}`);
+      }
       res = await this.request<NewSessionResult>('session/new', { cwd, mcpServers: [] });
     }
     await this.applyMode(res, preferredModes);

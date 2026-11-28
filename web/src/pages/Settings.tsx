@@ -1,0 +1,191 @@
+import { useEffect, useState } from 'react';
+import { api, useResource } from '../api.ts';
+import { ErrorNote, Field, JobLog, useAsync } from '../components/common.tsx';
+import type { AgentProvider, Job, Settings } from '../../../shared/types.ts';
+
+interface Status {
+  node: string;
+  ffmpeg: string | null;
+  ffmpegOk: boolean;
+  ffprobe: string | null;
+  ytdlp: string | null;
+  git: string | null;
+  python: string | null;
+  opuscar: { path: string; installed: boolean; deps: boolean };
+  agents: { id: string; found: boolean }[];
+}
+
+const loginHelp: Record<string, string> = {
+  claude: '터미널에서 `claude`를 실행해 로그인 (Pro/Max 구독). 어댑터는 npx로 자동 설치돼요.',
+  codex: '터미널에서 `codex login`으로 ChatGPT 계정 로그인. 어댑터는 npx로 자동 설치돼요.',
+  antigravity: 'Antigravity CLI(`agy`)를 설치하고 `agy`를 한 번 실행해 Google 계정으로 로그인 (또는 `agy acp --login`).',
+};
+
+/** Splits a command line into words, keeping "quoted parts" together. */
+function splitArgs(s: string): string[] {
+  return (s.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((a) => a.replace(/^["']|["']$/g, ''));
+}
+const joinArgs = (a: string[]) => a.map((x) => (/\s/.test(x) ? `"${x}"` : x)).join(' ');
+
+export default function SettingsPage() {
+  const { data, setData } = useResource<Settings>('/settings', ['settings']);
+  const status = useResource<Status>('/status', []);
+  const [draft, setDraft] = useState<Settings | null>(null);
+  const [testJob, setTestJob] = useState<string | null>(null);
+  const [setupJob, setSetupJob] = useState<string | null>(null);
+  const [tiers, setTiers] = useState<string[]>(['voice', 'music']);
+  const { busy, error, run } = useAsync();
+  useEffect(() => {
+    if (data && !draft) setDraft(data);
+  }, [data, draft]);
+  if (!draft) return <div className="page muted">불러오는 중…</div>;
+  const dirty = JSON.stringify(draft) !== JSON.stringify(data);
+  const setAgent = (i: number, p: Partial<AgentProvider>) => setDraft({ ...draft, agents: draft.agents.map((a, k) => (k === i ? { ...a, ...p } : a)) });
+  const save = () =>
+    run(async () => {
+      const s = await api<Settings>('PUT', '/settings', draft);
+      setData(s);
+      setDraft(s);
+      void status.reload();
+    });
+  const st = status.data;
+  const tool = (label: string, v: string | null | undefined, ok = !!v, help?: string) => (
+    <div className="tool-row">
+      <span className={`dot ${ok ? 'done' : 'error'}`} /> <b>{label}</b> <span className="muted small">{v ?? '찾을 수 없음'}</span>
+      {!ok && help && <div className="muted tiny">{help}</div>}
+    </div>
+  );
+
+  return (
+    <div className="page settings">
+      <div className="page-head">
+        <div>
+          <h1>설정</h1>
+          <p className="muted">Motionary는 이 컴퓨터에서만 돌아가요. AI 작업은 이 컴퓨터에 로그인된 CLI(Claude Code, Codex, Antigravity)를 ACP로 불러서, 이미 쓰고 있는 구독 사용량으로 처리합니다. API 키는 필요 없어요.</p>
+        </div>
+        <button className="btn primary" disabled={!dirty || busy} onClick={save}>
+          {dirty ? '설정 저장' : '저장됨'}
+        </button>
+      </div>
+      <ErrorNote text={error} />
+
+      <section className="card">
+        <h2>AI 에이전트 (ACP)</h2>
+        <div className="agents">
+          {draft.agents.map((a, i) => {
+            const found = st?.agents.find((x) => x.id === a.id)?.found;
+            return (
+              <div key={a.id} className="agent-row">
+                <div className="row gap">
+                  <label className="row gap small-gap">
+                    <input type="radio" name="def" checked={draft.defaultAgent === a.id} onChange={() => setDraft({ ...draft, defaultAgent: a.id })} />
+                    <b>{a.label}</b>
+                  </label>
+                  {draft.defaultAgent === a.id && <span className="badge st-ready">기본</span>}
+                  {found === false && <span className="badge st-error">명령을 찾을 수 없음</span>}
+                  <span className="grow" />
+                  <label className="small">
+                    <input type="checkbox" checked={a.enabled} onChange={(e) => setAgent(i, { enabled: e.target.checked })} /> 사용
+                  </label>
+                  <button className="btn small" disabled={dirty} title={dirty ? '먼저 저장하세요' : ''} onClick={() => run(async () => setTestJob((await api<Job>('POST', `/agents/${a.id}/test`, { prompt: false })).id))}>
+                    연결 확인
+                  </button>
+                  <button className="btn small ghost" disabled={dirty} onClick={() => run(async () => setTestJob((await api<Job>('POST', `/agents/${a.id}/test`, { prompt: true })).id))}>
+                    짧은 질문 보내기
+                  </button>
+                </div>
+                <div className="row gap">
+                  <Field label="명령">
+                    <input value={a.command} onChange={(e) => setAgent(i, { command: e.target.value })} />
+                  </Field>
+                  <Field label="인자">
+                    <input className="grow" value={joinArgs(a.args)} onChange={(e) => setAgent(i, { args: splitArgs(e.target.value) })} />
+                  </Field>
+                  <Field label="권한 모드 (우선순위)" hint="세션 시작 때 고를 ACP 모드">
+                    <input value={(a.preferredModes ?? []).join(', ')} onChange={(e) => setAgent(i, { preferredModes: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} />
+                  </Field>
+                </div>
+                {loginHelp[a.id] && <div className="muted tiny">{loginHelp[a.id]}</div>}
+              </div>
+            );
+          })}
+        </div>
+        <p className="muted small">권한 요청은 자동으로 승인돼요(로컬 전용 앱). 에이전트는 각 작업 폴더 안에서 자기 파일·셸 도구로 일합니다.</p>
+        {testJob && <JobLog jobId={testJob} compact />}
+      </section>
+
+      <section className="card">
+        <h2>lemo-opuscar 라이브러리</h2>
+        <p className="muted small">
+          영상 제작 가이드(DIRECTOR.md, TECHNIQUE.md), 렌더링 도구, 99개 스타일이 들어 있는 <a href="https://github.com/lemomo-ai/lemo-opuscar" target="_blank" rel="noreferrer">lemo-opuscar</a>를 에이전트가 참고해 영상을 코드로 만듭니다. Claude Code 플러그인과 같은 폴더(~/lemo-opuscar)를 함께 쓸 수 있어요.
+        </p>
+        <Field label="경로">
+          <input value={draft.opuscarPath} onChange={(e) => setDraft({ ...draft, opuscarPath: e.target.value })} />
+        </Field>
+        {st && (
+          <div className="row gap wrap">
+            {tool('라이브러리', st.opuscar.installed ? st.opuscar.path : null)}
+            {tool('렌더 도구(npm, 브라우저, Python)', st.opuscar.deps ? '설치됨' : null)}
+          </div>
+        )}
+        <div className="row gap wrap">
+          <label className="small">
+            <input type="checkbox" checked={tiers.includes('voice')} onChange={(e) => setTiers(e.target.checked ? [...tiers, 'voice'] : tiers.filter((t) => t !== 'voice'))} /> 음성(TTS) 도구 포함
+          </label>
+          <label className="small">
+            <input type="checkbox" checked={tiers.includes('music')} onChange={(e) => setTiers(e.target.checked ? [...tiers, 'music'] : tiers.filter((t) => t !== 'music'))} /> 음악 도구 포함
+          </label>
+          <button className="btn" disabled={dirty || busy} onClick={() => run(async () => setSetupJob((await api<Job>('POST', '/opuscar/setup', { tiers })).id))}>
+            {st?.opuscar.installed ? '업데이트 / 도구 설치' : '설치하기'}
+          </button>
+        </div>
+        {setupJob && <JobLog jobId={setupJob} compact />}
+      </section>
+
+      <section className="card">
+        <h2>필요한 프로그램</h2>
+        {st ? (
+          <div className="tools">
+            {tool('Node', st.node, true)}
+            {tool('ffmpeg', st.ffmpeg, !!st.ffmpeg && st.ffmpegOk, st.ffmpeg ? 'lemo-opuscar 렌더링에는 ffmpeg 7 이상이 필요해요.' : 'ffmpeg 7 이상을 설치하세요.')}
+            {tool('ffprobe', st.ffprobe)}
+            {tool('yt-dlp', st.ytdlp, !!st.ytdlp, '유튜브 분석에 필요해요: `brew install yt-dlp` 또는 `pipx install yt-dlp`')}
+            {tool('git', st.git)}
+            {tool('Python', st.python, !!st.python, 'Python 3.11 이상 (또는 uv)')}
+          </div>
+        ) : (
+          <div className="muted">확인 중…</div>
+        )}
+        <div className="row gap wrap">
+          <Field label="ffmpeg 경로">
+            <input value={draft.ffmpegPath} onChange={(e) => setDraft({ ...draft, ffmpegPath: e.target.value })} />
+          </Field>
+          <Field label="ffprobe 경로">
+            <input value={draft.ffprobePath} onChange={(e) => setDraft({ ...draft, ffprobePath: e.target.value })} />
+          </Field>
+          <Field label="yt-dlp 경로">
+            <input value={draft.ytDlpPath} onChange={(e) => setDraft({ ...draft, ytDlpPath: e.target.value })} />
+          </Field>
+        </div>
+      </section>
+
+      <section className="card">
+        <h2>분석과 작업</h2>
+        <div className="row gap wrap">
+          <Field label="AI가 쓰는 언어" hint="기법 이름·설명, 클립 기본 언어">
+            <input value={draft.language} onChange={(e) => setDraft({ ...draft, language: e.target.value })} />
+          </Field>
+          <Field label="영상당 최대 장면 수">
+            <input type="number" min={1} max={200} value={draft.maxScenes} onChange={(e) => setDraft({ ...draft, maxScenes: Number(e.target.value) })} />
+          </Field>
+          <Field label="장면 전환 감도" hint="낮을수록 장면을 더 잘게 나눠요 (0.1~0.6)">
+            <input type="number" step={0.05} min={0.05} max={0.9} value={draft.sceneThreshold} onChange={(e) => setDraft({ ...draft, sceneThreshold: Number(e.target.value) })} />
+          </Field>
+          <Field label="동시에 돌릴 작업 수">
+            <input type="number" min={1} max={8} value={draft.maxConcurrentJobs} onChange={(e) => setDraft({ ...draft, maxConcurrentJobs: Number(e.target.value) })} />
+          </Field>
+        </div>
+      </section>
+    </div>
+  );
+}

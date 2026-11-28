@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getSettings } from '../config.ts';
+import { getSettings, runtimeAgent } from '../config.ts';
 import type { JobContext } from '../jobs.ts';
 import { AcpClient, AuthRequiredError, contentText, type ContentBlock, type SessionUpdate } from './client.ts';
 import type { AgentProvider } from '../../../shared/types.ts';
@@ -12,7 +12,7 @@ export function getAgent(id?: string): AgentProvider {
   const a = s.agents.find((x) => x.id === want) ?? s.agents.find((x) => x.id === s.defaultAgent) ?? s.agents[0];
   if (!a) throw new Error('설정된 에이전트가 없습니다');
   if (!a.enabled) throw new Error(`${a.label} 에이전트가 꺼져 있습니다 (설정에서 켜 주세요)`);
-  return a;
+  return runtimeAgent(a);
 }
 
 interface Live {
@@ -223,8 +223,9 @@ export async function runAgentTask(ctx: JobContext, o: AgentTaskOptions): Promis
 
 /** Connects to an agent and opens a session, to check it is installed and signed in. */
 export async function testAgent(ctx: JobContext, agentId: string, withPrompt: boolean) {
-  const agent = getSettings().agents.find((a) => a.id === agentId);
-  if (!agent) throw new Error(`알 수 없는 에이전트: ${agentId}`);
+  const found = getSettings().agents.find((a) => a.id === agentId);
+  if (!found) throw new Error(`알 수 없는 에이전트: ${agentId}`);
+  const agent = runtimeAgent(found);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'motionary-test-'));
   const client = new AcpClient({ command: agent.command, args: agent.args, cwd: dir, env: agent.env });
   const logging = attachLogging(client, ctx);

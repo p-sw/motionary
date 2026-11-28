@@ -80,7 +80,7 @@ export function apiRouter() {
         toolVersion(process.platform === 'win32' ? 'python' : 'python3', ['--version']),
       ]);
       const agents = await Promise.all(
-        st.agents.map(async (a) => ({ id: a.id, found: a.command === 'npx' || a.command === process.execPath ? true : !!(await toolVersion(a.command, ['--version'])) })),
+        st.agents.map(async (a) => ({ id: a.id, found: a.command === 'npx' || process.env.MOTIONARY_MOCK_AGENT ? true : !!(await toolVersion(a.command, ['--version'])) })),
       );
       const ffMajor = Number(ffmpeg?.match(/version\s+n?(\d+)/)?.[1] ?? 0);
       s.json({ node: process.version, ffmpeg, ffmpegOk: ffMajor >= 7, ffprobe, ytdlp, git, python, opuscar: opuscarStatus(), agents });
