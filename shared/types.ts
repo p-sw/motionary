@@ -10,7 +10,23 @@ export interface AgentProvider {
   env?: Record<string, string>;
   /** Session mode ids to try, in order, right after a session starts (e.g. bypassPermissions). */
   preferredModes?: string[];
+  /** Model id to switch each session to. Empty or missing: the CLI's own default model. */
+  model?: string;
   enabled: boolean;
+}
+
+export interface AgentModel {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+/** Models an agent listed the last time Motionary opened a session with it. */
+export interface AgentModelList {
+  models: AgentModel[];
+  /** The model a fresh session starts with (the CLI default). */
+  current?: string;
+  fetchedAt: string;
 }
 
 export interface Settings {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, useResource } from '../api.ts';
 import { ErrorNote, Field, JobLog, useAsync } from '../components/common.tsx';
-import type { AgentProvider, Job, Settings } from '../../../shared/types.ts';
+import type { AgentModelList, AgentProvider, Job, Settings } from '../../../shared/types.ts';
 
 interface Status {
   node: string;
@@ -27,9 +27,43 @@ function splitArgs(s: string): string[] {
 }
 const joinArgs = (a: string[]) => a.map((x) => (/\s/.test(x) ? `"${x}"` : x)).join(' ');
 
+const CUSTOM = '__custom__';
+
+/** Picks the model an agent's sessions switch to; empty = the CLI's own default. */
+function ModelPicker({ value, list, onChange }: { value: string; list?: AgentModelList; onChange: (v: string) => void }) {
+  const models = list?.models ?? [];
+  const known = !value || models.some((m) => m.id === value);
+  const [custom, setCustom] = useState(!known);
+  const def = list?.current ? models.find((m) => m.id === list.current)?.name ?? list.current : null;
+  return (
+    <div className="row gap small-gap">
+      <select
+        value={custom ? CUSTOM : value}
+        onChange={(e) => {
+          if (e.target.value === CUSTOM) setCustom(true);
+          else {
+            setCustom(false);
+            onChange(e.target.value);
+          }
+        }}
+      >
+        <option value="">CLI 기본값{def ? ` (${def})` : ''}</option>
+        {models.map((m) => (
+          <option key={m.id} value={m.id} title={m.description}>
+            {m.name && m.name !== m.id ? `${m.name} · ${m.id}` : m.id}
+          </option>
+        ))}
+        <option value={CUSTOM}>직접 입력…</option>
+      </select>
+      {custom && <input value={value} placeholder="모델 id" onChange={(e) => onChange(e.target.value)} />}
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const { data, setData } = useResource<Settings>('/settings', ['settings']);
   const status = useResource<Status>('/status', []);
+  const modelLists = useResource<Record<string, AgentModelList>>('/agents/models', ['settings']);
   const [draft, setDraft] = useState<Settings | null>(null);
   const [testJob, setTestJob] = useState<string | null>(null);
   const [setupJob, setSetupJob] = useState<string | null>(null);
@@ -105,12 +139,24 @@ export default function SettingsPage() {
                     <input value={(a.preferredModes ?? []).join(', ')} onChange={(e) => setAgent(i, { preferredModes: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} />
                   </Field>
                 </div>
+                <div className="row gap">
+                  <Field
+                    label="모델"
+                    hint={
+                      modelLists.data?.[a.id]
+                        ? `목록은 ${new Date(modelLists.data[a.id].fetchedAt).toLocaleString('ko-KR')}에 에이전트에게서 받았어요`
+                        : '‘연결 확인’을 누르면 에이전트가 고를 수 있는 모델 목록을 받아와요'
+                    }
+                  >
+                    <ModelPicker key={`${a.id}:${modelLists.data?.[a.id]?.fetchedAt ?? ''}`} value={a.model ?? ''} list={modelLists.data?.[a.id]} onChange={(v) => setAgent(i, { model: v.trim() || undefined })} />
+                  </Field>
+                </div>
                 {loginHelp[a.id] && <div className="muted tiny">{loginHelp[a.id]}</div>}
               </div>
             );
           })}
         </div>
-        <p className="muted small">권한 요청은 자동으로 승인돼요(로컬 전용 앱). 에이전트는 각 작업 폴더 안에서 자기 파일·셸 도구로 일합니다.</p>
+        <p className="muted small">모델을 ‘CLI 기본값’으로 두면 각 CLI가 원래 쓰는 모델을 그대로 써요. 고른 모델로 바꾸지 못하면 작업은 기본 모델로 계속하고 작업 로그에 이유를 남겨요. 권한 요청은 자동으로 승인돼요(로컬 전용 앱). 에이전트는 각 작업 폴더 안에서 자기 파일·셸 도구로 일합니다.</p>
         {testJob && <JobLog jobId={testJob} compact />}
       </section>
 

@@ -16,7 +16,7 @@ API 키를 쓰지 않습니다. 이 컴퓨터에 **로그인된 CLI**를 [Agent 
 | Codex | `npx -y @agentclientprotocol/codex-acp@latest` | `codex login` (ChatGPT 계정) |
 | Antigravity | `agy acp --dangerously-skip-permissions` | `agy` 실행 후 로그인 (또는 `agy acp --login`) |
 
-명령과 인자는 **설정** 페이지에서 바꿀 수 있고, "연결 확인"으로 로그인 상태를 바로 볼 수 있어요. 작업마다 어떤 에이전트를 쓸지 고를 수 있습니다. 에이전트는 작업 폴더 안에서 자기 파일·셸 도구로 일하고, 권한 요청은 자동으로 승인됩니다(로컬 전용이라서).
+명령과 인자는 **설정** 페이지에서 바꿀 수 있고, "연결 확인"으로 로그인 상태를 바로 볼 수 있어요. 작업마다 어떤 에이전트를 쓸지 고를 수 있습니다. 에이전트별 **모델**도 설정에서 고를 수 있어요: "연결 확인"을 누르면 에이전트가 ACP로 알려주는 모델 목록을 받아오고(세션 설정 옵션 `session/set_config_option`, 예전 방식인 `session/set_model`도 지원), "CLI 기본값"으로 두면 각 CLI가 원래 쓰는 모델을 씁니다. 고른 모델로 바꾸지 못하면 기본 모델로 계속하고 작업 로그에 이유를 남깁니다. 에이전트는 작업 폴더 안에서 자기 파일·셸 도구로 일하고, 권한 요청은 자동으로 승인됩니다(로컬 전용이라서).
 
 ### Claude Code에서 "Authentication required"가 날 때
 

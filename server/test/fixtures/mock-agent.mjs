@@ -8,6 +8,21 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const sessions = new Map();
+// Models, like the real adapters: a `model` config option (claude-agent-acp, codex-acp),
+// or with MOCK_MODEL_API=legacy the older `models` field, or none at all.
+const MODELS = [
+  { value: 'mock-default', name: 'Mock Default' },
+  { value: 'mock-fast', name: 'Mock Fast', description: 'Quicker' },
+];
+const modelApi = process.env.MOCK_MODEL_API || 'config';
+const sessionModel = new Map();
+const modelFields = (sid) => {
+  const current = sessionModel.get(sid);
+  if (modelApi === 'config')
+    return { configOptions: [{ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: current, options: [{ group: 'all', name: 'All', options: MODELS }] }] };
+  if (modelApi === 'legacy') return { models: { currentModelId: current, availableModels: MODELS.map((m) => ({ modelId: m.value, name: m.name })) } };
+  return {};
+};
 let nextReq = 1000;
 const waiting = new Map();
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
@@ -87,7 +102,7 @@ async function work(sid, cwd, text) {
     );
     say(sid, revision ? `Revision ${revision[1]} applied.` : 'Clip rendered.');
   } else {
-    say(sid, 'OK');
+    say(sid, `OK [model:${sessionModel.get(sid)}]`);
   }
   update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed' });
 }
@@ -120,8 +135,17 @@ process.stdin.on('data', async (d) => {
       else if (method === 'session/new') {
         const sid = 'sess_' + Math.random().toString(36).slice(2);
         sessions.set(sid, params.cwd);
-        send({ id, result: { sessionId: sid, modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'bypassPermissions', name: 'Bypass' }] } } });
+        sessionModel.set(sid, 'mock-default');
+        send({ id, result: { sessionId: sid, modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'bypassPermissions', name: 'Bypass' }] }, ...modelFields(sid) } });
       } else if (method === 'session/set_mode') send({ id, result: {} });
+      else if ((method === 'session/set_config_option' && modelApi === 'config' && params.configId === 'model') || (method === 'session/set_model' && modelApi === 'legacy')) {
+        const want = params.value ?? params.modelId;
+        if (!MODELS.some((m) => m.value === want)) send({ id, error: { code: -32602, message: `Unknown model: ${want}` } });
+        else {
+          sessionModel.set(params.sessionId, want);
+          send({ id, result: modelFields(params.sessionId) });
+        }
+      }
       else if (method === 'session/prompt') {
         const text = (params.prompt || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
         await work(params.sessionId, sessions.get(params.sessionId), text);
