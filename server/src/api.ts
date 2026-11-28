@@ -10,7 +10,8 @@ import { getModelLists, testAgent } from './acp/agents.ts';
 import { frameAt, toolVersion } from './media/ffmpeg.ts';
 import { isYoutubeUrl } from './media/youtube.ts';
 import { listStyles, opuscarStatus, setupOpuscar } from './opuscar.ts';
-import { normCategory, retryAnalysis, sourceDir, startAnalysis, techniqueDir } from './pipelines/analyze.ts';
+import { normCategory, parseRange, retryAnalysis, sourceDir, startAnalysis, techniqueDir } from './pipelines/analyze.ts';
+import { demoFile, startDemo } from './pipelines/demo.ts';
 import { addPhoto, addSfxFile, createClip, deleteClip, generateClip, projectDir, remixClip, removePhoto, removeSfxFile, reviseClip, setSegments, versionFile } from './pipelines/clip.ts';
 import { cleanCues, ensureNarration, mixFile, sfxUploadDir, voiceFile } from './pipelines/narration.ts';
 import { builtinSfx } from './media/sfx.ts';
@@ -184,10 +185,13 @@ export function apiRouter() {
     wrap((q, s) => {
       const url = str(q.body?.url).trim();
       const agentId = str(q.body?.agent) || undefined;
-      if (q.file) return s.json(startAnalysis({ uploadPath: q.file.path, uploadName: q.file.originalname, agentId }));
+      const b = q.body ?? {};
+      // Optional time range: only that part is analysed, in fixed slices.
+      const range = str(b.rangeStart).trim() || str(b.rangeDuration).trim() ? parseRange({ start: b.rangeStart, duration: b.rangeDuration, interval: b.rangeInterval }) : undefined;
+      if (q.file) return s.json(startAnalysis({ uploadPath: q.file.path, uploadName: fileName(q.file.originalname), agentId, range }));
       if (!url) throw bad('유튜브 링크나 영상 파일을 주세요');
       if (!isYoutubeUrl(url) && !/^https?:\/\//.test(url)) throw bad('올바른 링크가 아닙니다');
-      s.json(startAnalysis({ url, agentId }));
+      s.json(startAnalysis({ url, agentId, range }));
     }),
   );
   r.post(
@@ -249,7 +253,10 @@ export function apiRouter() {
         db.techniques.update(p(q, 'id'), (t) => {
           if (typeof b.name === 'string') t.name = b.name.trim() || t.name;
           if (b.category) t.category = normCategory(b.category);
-          if (typeof b.summary === 'string') t.summary = b.summary;
+          if (typeof b.summary === 'string' && b.summary !== t.summary) {
+            t.summary = b.summary;
+            t.summaryEdited = true;
+          }
           if (Array.isArray(b.tags)) t.tags = b.tags.map(String).filter(Boolean);
           if (typeof b.skill === 'string') t.skill = b.skill;
           if (b.opuscarStyle !== undefined) t.opuscarStyle = str(b.opuscarStyle) || null;
@@ -287,6 +294,8 @@ export function apiRouter() {
   );
   r.get('/techniques/:id/thumb', (q, s) => sendIf(s, path.join(techniqueDir(p(q, 'id')), 'thumb.jpg')));
   r.get('/techniques/:id/preview', (q, s) => sendIf(s, path.join(techniqueDir(p(q, 'id')), 'preview.mp4')));
+  r.post('/techniques/:id/demo', wrap((q, s) => s.json(startDemo(p(q, 'id')))));
+  r.get('/techniques/:id/demo.mp4', (q, s) => sendIf(s, demoFile(p(q, 'id'))));
   r.get(
     '/techniques/:id/skill.md',
     wrap((q, s) => {

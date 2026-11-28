@@ -3,7 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { api, useResource } from '../api.ts';
 import { AgentSelect, ErrorNote, Field, JobLogModal, Markdown, Modal, StatusBadge, useAsync, useDefaultAgent } from '../components/common.tsx';
 import { JobProgressView } from '../components/JobProgress.tsx';
-import { fmtTime } from '../../../shared/timeline.ts';
+import { fmtTime, parseTime } from '../../../shared/timeline.ts';
 import { TECHNIQUE_CATEGORIES, type Technique, type VideoSource } from '../../../shared/types.ts';
 
 export const categoryLabel: Record<string, string> = {
@@ -37,6 +37,7 @@ export default function Library() {
   const [cat, setCat] = useState('');
   const [src, setSrc] = useState('');
   const [logId, setLogId] = useState<string | null>(null);
+  const [rangeOf, setRangeOf] = useState<string | null>(null);
 
   const list = useMemo(() => {
     const s = q.trim().toLowerCase();
@@ -69,7 +70,14 @@ export default function Library() {
           <h2>분석한 영상</h2>
           <div className="sources">
             {sources.data!.map((s) => (
-              <SourceCard key={s.id} s={s} onLog={() => s.jobId && setLogId(s.jobId)} onFilter={() => setSrc(src === s.id ? '' : s.id)} active={src === s.id} />
+              <SourceCard
+                key={s.id}
+                s={s}
+                onLog={() => s.jobId && setLogId(s.jobId)}
+                onFilter={() => setSrc(src === s.id ? '' : s.id)}
+                onRange={() => setRangeOf(s.id)}
+                active={src === s.id}
+              />
             ))}
           </div>
         </section>
@@ -106,6 +114,14 @@ export default function Library() {
 
       {techId && <TechniqueModal id={techId} onClose={() => nav('/library')} />}
       {logId && <JobLogModal jobId={logId} onClose={() => setLogId(null)} />}
+      {rangeOf && !techId && (
+        <RangeResultModal
+          sourceId={rangeOf}
+          onClose={() => setRangeOf(null)}
+          onLog={setLogId}
+          onOpen={(id) => nav(`/library/${id}`)}
+        />
+      )}
     </div>
   );
 }
@@ -115,16 +131,32 @@ function AnalyzeForm() {
   const [url, setUrl] = useState('');
   const [agent, setAgent] = useState('');
   const [file, setFile] = useState<File | null>(null);
+  const [useRange, setUseRange] = useState(false);
+  const [rStart, setRStart] = useState('');
+  const [rDur, setRDur] = useState('30');
+  const [rInt, setRInt] = useState('2');
   const { busy, error, run } = useAsync();
   useEffect(() => {
     if (def && !agent) setAgent(def);
   }, [def, agent]);
+  // A link with ?t=179 (or 2m59s) fills in the start time.
+  useEffect(() => {
+    const t = urlStartTime(url);
+    if (t != null && !rStart) setRStart(fmtTime(t, false));
+  }, [url]); // eslint-disable-line react-hooks/exhaustive-deps
+  const range = useRange ? rangePreview(rStart, rDur, rInt) : null;
   const submit = () =>
     run(async () => {
+      if (range && !range.ok) throw new Error(range.text);
       const fd = new FormData();
       if (file) fd.append('file', file);
       else fd.append('url', url.trim());
       fd.append('agent', agent);
+      if (useRange) {
+        fd.append('rangeStart', rStart.trim());
+        fd.append('rangeDuration', rDur.trim());
+        fd.append('rangeInterval', rInt.trim());
+      }
       await api('POST', '/sources', fd);
       setUrl('');
       setFile(null);
@@ -150,16 +182,46 @@ function AnalyzeForm() {
           </button>
         )}
         <AgentSelect value={agent} onChange={setAgent} />
-        <button className="btn primary" disabled={busy || (!url.trim() && !file)} onClick={submit}>
-          분석해서 기법 만들기
+        <button className="btn primary" disabled={busy || (!url.trim() && !file) || (range != null && !range.ok)} onClick={submit}>
+          {useRange ? '구간 효과 뽑기' : '분석해서 기법 만들기'}
         </button>
+      </div>
+      <div className="row gap wrap range-row">
+        <label className="row small-gap">
+          <input type="checkbox" checked={useRange} onChange={(e) => setUseRange(e.target.checked)} />
+          일부 구간만 몇 초 간격으로 분석
+        </label>
+        {useRange && (
+          <>
+            <label className="row small-gap">
+              시작
+              <input className="time" placeholder="2:59" value={rStart} onChange={(e) => setRStart(e.target.value)} />
+            </label>
+            <label className="row small-gap">
+              길이
+              <input className="time" placeholder="30" value={rDur} onChange={(e) => setRDur(e.target.value)} />
+              초
+            </label>
+            <label className="row small-gap">
+              간격
+              <select value={rInt} onChange={(e) => setRInt(e.target.value)}>
+                {['1', '1.5', '2', '2.5', '3', '4', '5'].map((v) => (
+                  <option key={v} value={v}>
+                    {v}초
+                  </option>
+                ))}
+              </select>
+            </label>
+            {range && <span className={range.ok ? 'muted small' : 'error-note small'}>{range.text}</span>}
+          </>
+        )}
       </div>
       <ErrorNote text={error} />
     </div>
   );
 }
 
-function SourceCard({ s, onLog, onFilter, active }: { s: VideoSource; onLog: () => void; onFilter: () => void; active: boolean }) {
+function SourceCard({ s, onLog, onFilter, onRange, active }: { s: VideoSource; onLog: () => void; onFilter: () => void; onRange: () => void; active: boolean }) {
   const { run, error } = useAsync();
   const working = !['done', 'error'].includes(s.status);
   return (
@@ -169,7 +231,8 @@ function SourceCard({ s, onLog, onFilter, active }: { s: VideoSource; onLog: () 
           <div className="title">{s.title}</div>
           <div className="muted small">
             {s.duration ? `${fmtTime(s.duration, false)} · ` : ''}
-            {s.scenes.length ? `장면 ${s.scenes.length}개 · ` : ''}
+            {s.range ? `${s.range.interval}초 간격 · ` : ''}
+            {s.scenes.length ? `${s.range ? '구간' : '장면'} ${s.scenes.length}개 · ` : ''}
             {s.techniqueIds.length ? `기법 ${s.techniqueIds.length}개 · ` : ''}
             <span className={working ? 'working' : ''}>{sourceStatus[s.status]}</span>
           </div>
@@ -178,6 +241,11 @@ function SourceCard({ s, onLog, onFilter, active }: { s: VideoSource; onLog: () 
       </div>
       {working && s.jobId && <JobProgressView jobId={s.jobId} onOpenLog={onLog} />}
       <div className="row gap small-gap">
+        {s.range && s.techniqueIds.length > 0 && (
+          <button className="btn small primary" onClick={onRange}>
+            구간별 결과
+          </button>
+        )}
         {s.techniqueIds.length > 0 && (
           <button className="btn small" onClick={onFilter}>
             {active ? '전체 보기' : '이 영상의 기법'}
@@ -357,5 +425,137 @@ function TechniqueModal({ id, onClose }: { id: string; onClose: () => void }) {
         </button>
       </div>
     </Modal>
+  );
+}
+
+/** Start time from a YouTube link's t= / start= parameter (179, 179s, 2m59s, 1h2m3s). */
+export function urlStartTime(url: string): number | null {
+  let v: string | null = null;
+  try {
+    const u = new URL(url.trim());
+    v = u.searchParams.get('t') ?? u.searchParams.get('start');
+    if (!v && u.hash.startsWith('#t=')) v = u.hash.slice(3);
+  } catch {
+    return null;
+  }
+  if (!v) return null;
+  if (/^\d+(\.\d+)?$/.test(v)) return Number(v);
+  const m = v.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+  if (!m || !(m[1] || m[2] || m[3])) return null;
+  return (+(m[1] ?? 0)) * 3600 + (+(m[2] ?? 0)) * 60 + +(m[3] ?? 0);
+}
+
+/** "2:59~3:29 · 2초씩 15구간", or what is wrong with the input. */
+function rangePreview(start: string, dur: string, interval: string): { ok: boolean; text: string } {
+  const a = parseTime(start);
+  const d = parseTime(dur);
+  const i = Number(interval);
+  if (!start.trim() || !Number.isFinite(a) || a < 0) return { ok: false, text: '시작 시간을 mm:ss로 적어 주세요 (예: 2:59)' };
+  if (!Number.isFinite(d) || d <= 0) return { ok: false, text: '길이를 초로 적어 주세요 (예: 30)' };
+  if (d > 600) return { ok: false, text: '길이는 10분까지 넣을 수 있어요' };
+  const n = Math.ceil(d / i - 1e-9);
+  if (n > 60) return { ok: false, text: `구간이 ${n}개라 너무 많아요 (최대 60개)` };
+  return { ok: true, text: `${fmtTime(a, false)}~${fmtTime(a + d, false)} · ${i}초씩 약 ${n}구간` };
+}
+
+const demoLabel: Record<string, string> = { queued: '대기 중', working: '만드는 중', ready: '완료', error: '실패' };
+
+function RangeResultModal({ sourceId, onClose, onLog, onOpen }: { sourceId: string; onClose: () => void; onLog: (jobId: string) => void; onOpen: (id: string) => void }) {
+  const { data: src } = useResource<VideoSource>(`/sources/${sourceId}`, ['sources']);
+  const techs = useResource<Technique[]>('/techniques', ['techniques']);
+  const mine = useMemo(() => (techs.data ?? []).filter((t) => t.source?.sourceId === sourceId), [techs.data, sourceId]);
+  const common = mine.find((t) => t.id === src?.commonTechniqueId || t.role === 'common');
+  const rows = useMemo(
+    () => (src?.scenes ?? []).map((sc) => ({ scene: sc, techs: mine.filter((t) => t.role !== 'common' && t.source?.sceneIndex === sc.index) })),
+    [src, mine],
+  );
+  return (
+    <Modal title={src ? `구간별 효과: ${src.title}` : '구간별 효과'} onClose={onClose} wide>
+      {!src ? (
+        <div className="muted">불러오는 중…</div>
+      ) : (
+        <div className="range-result">
+          {src.summary && <p className="muted small">{src.summary}</p>}
+          <p className="muted small">
+            설명을 고치면 그 내용이 기법 스킬보다 우선해요. "적용결과 미리보기"는 AI가 그 설명대로 짧은 예시 영상을 만들어 보여줘요{common ? ' (공통 스타일도 함께 적용)' : ''}.
+          </p>
+          {common && <RangeRow label="공통" t={common} onLog={onLog} onOpen={onOpen} />}
+          {rows.map(({ scene, techs: ts }) =>
+            ts.length ? (
+              ts.map((t) => <RangeRow key={t.id} label={`${fmtTime(scene.start, false)} ~ ${fmtTime(scene.end, false)}`} t={t} onLog={onLog} onOpen={onOpen} />)
+            ) : (
+              <div key={scene.index} className="range-item">
+                <div className="range-label">{`${fmtTime(scene.start, false)} ~ ${fmtTime(scene.end, false)}`}</div>
+                <div className="muted small">{scene.description || '이 구간에서 뽑은 효과가 없어요'}</div>
+              </div>
+            ),
+          )}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function RangeRow({ label, t, onLog, onOpen }: { label: string; t: Technique; onLog: (jobId: string) => void; onOpen: (id: string) => void }) {
+  const [text, setText] = useState(t.summary);
+  const [hover, setHover] = useState(false);
+  const save = useAsync();
+  const demo = useAsync();
+  useEffect(() => setText(t.summary), [t.summary]);
+  const dirty = text !== t.summary;
+  const d = t.demo;
+  const working = d && (d.status === 'queued' || d.status === 'working');
+  const stale = d?.status === 'ready' && d.summary != null && d.summary !== t.summary;
+  const persist = () => (dirty ? api('PUT', `/techniques/${t.id}`, { summary: text }) : Promise.resolve());
+  return (
+    <div className="range-item">
+      <div className="range-label">
+        <div>{label}</div>
+        <div className="muted tiny clamp2">{t.name}</div>
+      </div>
+      <div className="range-media" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)} title="원본 구간">
+        {hover && t.hasPreview ? (
+          <video src={`/api/techniques/${t.id}/preview`} autoPlay muted loop playsInline />
+        ) : t.hasThumb ? (
+          <img src={`/api/techniques/${t.id}/thumb?u=${encodeURIComponent(t.updatedAt)}`} alt="" loading="lazy" />
+        ) : (
+          <div className="thumb-empty">{categoryLabel[t.category]}</div>
+        )}
+      </div>
+      <div className="range-text">
+        <textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} onBlur={() => dirty && save.run(persist)} />
+        <div className="row small-gap">
+          {dirty && <span className="muted tiny">저장 안 됨</span>}
+          {t.summaryEdited && !dirty && <span className="muted tiny">직접 고친 설명</span>}
+          <button className="btn ghost small" onClick={() => onOpen(t.id)}>
+            스킬 보기
+          </button>
+        </div>
+        <ErrorNote text={save.error} />
+      </div>
+      <div className="range-demo">
+        {d?.status === 'ready' && !working && <video src={`/api/techniques/${t.id}/demo.mp4?u=${encodeURIComponent(d.updatedAt)}`} controls loop playsInline muted />}
+        {working && d?.jobId && <JobProgressView jobId={d.jobId} onOpenLog={() => onLog(d.jobId!)} />}
+        {d?.status === 'error' && <div className="error-note small clamp2">{d.error}</div>}
+        <button
+          className={`btn small ${d?.status === 'ready' && !stale ? '' : 'accent'}`}
+          disabled={!!working || demo.busy}
+          onClick={() =>
+            demo.run(async () => {
+              await persist();
+              await api('POST', `/techniques/${t.id}/demo`, {});
+            })
+          }
+        >
+          {working ? `미리보기 ${demoLabel[d!.status]}` : d?.status === 'ready' ? (stale || dirty ? '바뀐 설명으로 다시 만들기' : '다시 만들기') : '적용결과 미리보기'}
+        </button>
+        {d?.status === 'error' && d.jobId && (
+          <button className="btn ghost small" onClick={() => onLog(d.jobId!)}>
+            기록
+          </button>
+        )}
+        <ErrorNote text={demo.error} />
+      </div>
+    </div>
   );
 }

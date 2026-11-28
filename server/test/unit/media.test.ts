@@ -79,3 +79,48 @@ test('job progress resets per-step fields on a new step', () => {
   const p3 = mergeProgress(p2, { step: 1, current: 0, total: 3 });
   assert.deepEqual(p3, { steps, step: 1, current: 0, total: 3 });
 });
+
+test('fixedSlices cuts a range into equal slices and folds a short tail', async () => {
+  const { fixedSlices } = await import('../../src/media/ffmpeg.ts');
+  assert.deepEqual(fixedSlices(179, 209, 2).length, 15);
+  assert.deepEqual(fixedSlices(179, 209, 2)[0], { start: 179, end: 181 });
+  assert.deepEqual(fixedSlices(179, 209, 2)[14], { start: 207, end: 209 });
+  // 10 s by 3 s: 3,3,3 and a 1 s tail (< half) joins the last slice.
+  assert.deepEqual(fixedSlices(0, 10, 3), [{ start: 0, end: 3 }, { start: 3, end: 6 }, { start: 6, end: 10 }]);
+  // 11 s by 3 s: the 2 s tail stays its own slice.
+  assert.equal(fixedSlices(0, 11, 3).length, 4);
+  assert.deepEqual(fixedSlices(5, 5, 2), []);
+  assert.deepEqual(fixedSlices(0, 1, 2), [{ start: 0, end: 1 }]);
+});
+
+test('parseRange reads mm:ss and seconds and refuses bad ranges', async () => {
+  const { parseRange } = await import('../../src/pipelines/analyze.ts');
+  assert.deepEqual(parseRange({ start: '2:59', duration: '30', interval: '2' }), { start: 179, duration: 30, interval: 2 });
+  assert.deepEqual(parseRange({ start: '1:02:03', duration: '0:30', interval: undefined }), { start: 3723, duration: 30, interval: 2 });
+  assert.deepEqual(parseRange({ start: 10, duration: 5, interval: 2.5 }), { start: 10, duration: 5, interval: 2.5 });
+  assert.throws(() => parseRange({ start: 'abc', duration: '30' }), /시작 시간/);
+  assert.throws(() => parseRange({ start: '0:10', duration: '0' }), /길이/);
+  assert.throws(() => parseRange({ start: '0:10', duration: '30', interval: '0.5' }), /간격/);
+  assert.throws(() => parseRange({ start: '0:10', duration: '300', interval: '1' }), /너무 많아요/);
+  assert.throws(() => parseRange({ start: '0', duration: '700', interval: '10' }), /10분/);
+});
+
+test('yt-dlp section argument and range answers', async () => {
+  const { sectionArg } = await import('../../src/media/youtube.ts');
+  const { rangeToScenes } = await import('../../src/pipelines/analyze.ts');
+  assert.equal(sectionArg(179, 209), '*179-209');
+  assert.equal(sectionArg(-1, 2.5), '*0-2.5');
+  const r = rangeToScenes({ common: { name: 'c' }, segments: [{ index: 0, description: 'd', technique: { name: 'a' } }, { index: 1 }] });
+  assert.deepEqual(r.scenes, [
+    { index: 0, description: 'd', techniques: [{ name: 'a' }] },
+    { index: 1, description: undefined, techniques: [] },
+  ]);
+  assert.deepEqual(rangeToScenes({ scenes: [] }), { scenes: [] });
+});
+
+test('techniqueDoc puts a user-edited summary first', async () => {
+  const { techniqueDoc } = await import('../../src/prompts.ts');
+  const t: any = { skill: '# X\n\nbody', summary: '오른쪽에서 왼쪽', summaryEdited: true, source: null };
+  assert.ok(techniqueDoc(t).startsWith("The user's description"));
+  assert.ok(!techniqueDoc({ ...t, summaryEdited: false }).includes("The user's description"));
+});

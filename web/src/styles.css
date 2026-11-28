@@ -1631,3 +1631,64 @@ main {
 .seg.sel {
   opacity: 1;
 }
+
+/* ---- time-range analysis ---- */
+.range-row {
+  margin-top: 10px;
+  align-items: center;
+}
+.range-row input.time {
+  width: 72px;
+}
+.range-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.range-item {
+  display: grid;
+  grid-template-columns: 110px 160px 1fr 240px;
+  gap: 12px;
+  align-items: start;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.range-label {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.range-media {
+  aspect-ratio: 16 / 9;
+  background: #0b0c0f;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.range-media img,
+.range-media video,
+.range-demo video {
+  width: 100%;
+  display: block;
+  object-fit: cover;
+}
+.range-demo video {
+  border-radius: 6px;
+  background: #0b0c0f;
+}
+.range-text textarea {
+  width: 100%;
+  resize: vertical;
+}
+.range-text,
+.range-demo {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+@media (max-width: 900px) {
+  .range-item {
+    grid-template-columns: 1fr;
+  }
+}

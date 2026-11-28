@@ -91,6 +91,22 @@ export function buildScenes(cuts: number[], duration: number, minLen = 1.2, maxS
 
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
+/**
+ * Cuts [start, end) into slices of `interval` seconds. A last slice shorter
+ * than half an interval joins the one before it.
+ */
+export function fixedSlices(start: number, end: number, interval: number): { start: number; end: number }[] {
+  const out: { start: number; end: number }[] = [];
+  if (!(end > start) || !(interval > 0)) return out;
+  for (let t = start; t < end - 1e-6; t += interval) out.push({ start: t, end: Math.min(end, t + interval) });
+  const last = out[out.length - 1];
+  if (out.length > 1 && last.end - last.start < interval / 2) {
+    out.pop();
+    out[out.length - 1].end = last.end;
+  }
+  return out.map((s) => ({ start: r3(s.start), end: r3(s.end) }));
+}
+
 export async function frameAt(file: string, t: number, out: string, width = 640) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   await runOk(ff(), ['-hide_banner', '-y', '-ss', String(Math.max(0, t)), '-i', file, '-frames:v', '1', '-vf', `scale=${width}:-2`, '-q:v', '3', out]);
