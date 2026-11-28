@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api, useResource } from '../api.ts';
 import { ErrorNote, Field, JobLog, useAsync } from '../components/common.tsx';
-import type { AgentModelList, AgentProvider, Job, Settings } from '../../../shared/types.ts';
+import type { AgentModelList, AgentProvider, Job, Settings, TtsSettings } from '../../../shared/types.ts';
+import { EDGE_KO_VOICES } from '../../../shared/narration.ts';
 
 interface Status {
   node: string;
@@ -13,6 +14,13 @@ interface Status {
   python: string | null;
   opuscar: { path: string; installed: boolean; deps: boolean };
   agents: { id: string; found: boolean }[];
+  tts?: { edge: string | null; say: boolean; elevenlabs: boolean };
+}
+
+interface Voices {
+  say: { id: string; label: string; lang: string }[];
+  elevenlabs: { id: string; label: string }[];
+  elevenlabsError?: string;
 }
 
 const loginHelp: Record<string, string> = {
@@ -64,6 +72,7 @@ export default function SettingsPage() {
   const { data, setData } = useResource<Settings>('/settings', ['settings']);
   const status = useResource<Status>('/status', []);
   const modelLists = useResource<Record<string, AgentModelList>>('/agents/models', ['settings']);
+  const voices = useResource<Voices>('/tts/voices', ['settings']);
   const [draft, setDraft] = useState<Settings | null>(null);
   const [testJob, setTestJob] = useState<string | null>(null);
   const [setupJob, setSetupJob] = useState<string | null>(null);
@@ -74,6 +83,8 @@ export default function SettingsPage() {
   }, [data, draft]);
   if (!draft) return <div className="page muted">불러오는 중…</div>;
   const dirty = JSON.stringify(draft) !== JSON.stringify(data);
+  const setTts = (p: Partial<TtsSettings>) => setDraft({ ...draft, tts: { ...draft.tts, ...p } });
+  const t = draft.tts;
   const setAgent = (i: number, p: Partial<AgentProvider>) => setDraft({ ...draft, agents: draft.agents.map((a, k) => (k === i ? { ...a, ...p } : a)) });
   const save = () =>
     run(async () => {
@@ -211,6 +222,94 @@ export default function SettingsPage() {
           </Field>
           <Field label="yt-dlp 경로">
             <input value={draft.ytDlpPath} onChange={(e) => setDraft({ ...draft, ytDlpPath: e.target.value })} />
+          </Field>
+        </div>
+      </section>
+
+      <section className="card">
+        <h2>내레이션 (TTS)</h2>
+        <p className="muted small">
+          클립을 만들 때 대본을 먼저 TTS로 읽고, 그 읽는 시간이 클립 길이가 돼요. Edge TTS는 무료이고 키가 필요 없지만 인터넷을 써요. 인터넷이 안 되면 macOS 내장 음성(say)으로 바꿔 읽어요. ElevenLabs는 API 키를 넣으면 쓸 수 있고, 실패하면 같은 순서로 대신 읽어요.
+        </p>
+        {st?.tts && (
+          <div className="row gap wrap">
+            {tool('edge-tts', st.tts.edge, !!st.tts.edge, '설정 → lemo-opuscar에서 "음성(TTS) 도구 포함"으로 설치하거나 `pipx install edge-tts`')}
+            {tool('macOS say', st.tts.say ? '사용 가능' : null, st.tts.say, 'Mac에서만 쓸 수 있어요')}
+            {tool('ElevenLabs', st.tts.elevenlabs ? 'API 키 있음' : '키 없음 (선택 사항)', st.tts.elevenlabs || t.engine !== 'elevenlabs', 'API 키를 넣고 저장하세요')}
+          </div>
+        )}
+        <div className="row gap wrap">
+          <Field label="엔진">
+            <select value={t.engine} onChange={(e) => setTts({ engine: e.target.value as TtsSettings['engine'] })}>
+              <option value="auto">Edge TTS (안 되면 macOS say)</option>
+              <option value="edge">Edge TTS만</option>
+              <option value="say">macOS say만 (오프라인)</option>
+              <option value="elevenlabs">ElevenLabs (API 키)</option>
+            </select>
+          </Field>
+          <Field label="Edge 목소리">
+            <select value={EDGE_KO_VOICES.some((v) => v.id === t.edgeVoice) ? t.edgeVoice : '__custom__'} onChange={(e) => e.target.value !== '__custom__' && setTts({ edgeVoice: e.target.value })}>
+              {EDGE_KO_VOICES.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label}
+                </option>
+              ))}
+              <option value="__custom__">직접 입력…</option>
+            </select>
+            {!EDGE_KO_VOICES.some((v) => v.id === t.edgeVoice) && <input value={t.edgeVoice} placeholder="예: en-US-AriaNeural" onChange={(e) => setTts({ edgeVoice: e.target.value })} />}
+          </Field>
+          <Field label="say 목소리" hint="macOS 설정 → 손쉬운 사용 → 읽어주기에서 고음질 음성을 받을 수 있어요">
+            {voices.data?.say.length ? (
+              <select value={t.sayVoice} onChange={(e) => setTts({ sayVoice: e.target.value })}>
+                {!voices.data.say.some((v) => v.id === t.sayVoice) && <option value={t.sayVoice}>{t.sayVoice}</option>}
+                {voices.data.say
+                  .slice()
+                  .sort((a, b) => Number(b.lang.startsWith('ko')) - Number(a.lang.startsWith('ko')))
+                  .map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label} ({v.lang})
+                    </option>
+                  ))}
+              </select>
+            ) : (
+              <input value={t.sayVoice} onChange={(e) => setTts({ sayVoice: e.target.value })} />
+            )}
+          </Field>
+          <Field label="edge-tts 명령" hint="비우면 자동으로 찾아요">
+            <input value={t.edgeCommand} placeholder="자동" onChange={(e) => setTts({ edgeCommand: e.target.value })} />
+          </Field>
+        </div>
+        <div className="row gap wrap">
+          <Field label="ElevenLabs API 키" hint="이 컴퓨터의 data/db/settings.json에만 저장돼요">
+            <input type="password" value={t.elevenlabsApiKey} placeholder="xi-…" autoComplete="off" onChange={(e) => setTts({ elevenlabsApiKey: e.target.value })} />
+          </Field>
+          <Field label="ElevenLabs 목소리" hint={voices.data?.elevenlabsError ?? (t.elevenlabsApiKey ? undefined : '키를 저장하면 목록이 나와요')}>
+            {voices.data?.elevenlabs.length ? (
+              <select value={t.elevenlabsVoiceId} onChange={(e) => setTts({ elevenlabsVoiceId: e.target.value })}>
+                <option value="">고르세요</option>
+                {voices.data.elevenlabs.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input value={t.elevenlabsVoiceId} placeholder="voice id" onChange={(e) => setTts({ elevenlabsVoiceId: e.target.value })} />
+            )}
+          </Field>
+          <Field label="ElevenLabs 모델">
+            <input value={t.elevenlabsModel} onChange={(e) => setTts({ elevenlabsModel: e.target.value })} />
+          </Field>
+        </div>
+        <div className="row gap wrap">
+          <Field label="말 빠르기" hint="1 = 보통 (0.5~2)">
+            <input type="number" step={0.05} min={0.5} max={2} value={t.rate} onChange={(e) => setTts({ rate: Number(e.target.value) })} />
+          </Field>
+          <Field label="문장 사이 쉼 (초)">
+            <input type="number" step={0.05} min={0} max={5} value={t.gap} onChange={(e) => setTts({ gap: Number(e.target.value) })} />
+          </Field>
+          <Field label="장면 사이 쉼 (초)" hint="대본의 [장면 N] 앞">
+            <input type="number" step={0.05} min={0} max={5} value={t.sceneGap} onChange={(e) => setTts({ sceneGap: Number(e.target.value) })} />
           </Field>
         </div>
       </section>

@@ -4,6 +4,7 @@ import { api, useDebounced, useResource } from '../api.ts';
 import { AgentSelect, ErrorNote, Field, JobLog, StatusBadge, useAsync } from '../components/common.tsx';
 import TechniquePicker from '../components/TechniquePicker.tsx';
 import VideoEditor from '../components/VideoEditor.tsx';
+import NarrationPanel from '../components/NarrationPanel.tsx';
 import { fmtTime } from '../../../shared/timeline.ts';
 import type { Clip, ClipSettings, TimeNote } from '../../../shared/types.ts';
 
@@ -60,6 +61,11 @@ export default function ClipEditor() {
       setData(await api('POST', `/clips/${id}/generate`));
       setTab('log');
     });
+  const remix = () =>
+    run(async () => {
+      setData(await api('POST', `/clips/${id}/remix`));
+      setTab('log');
+    });
   const revise = (ready: TimeNote[]) =>
     run(async () => {
       await api('PUT', `/clips/${id}`, { draftNotes: notes });
@@ -109,7 +115,7 @@ export default function ClipEditor() {
       {!latest ? (
         <div className="setup-layout">
           <div className="card">
-            <ClipSetup clip={clip} onPatch={patch} disabled={working} />
+            <ClipSetup clip={clip} onPatch={patch} onClip={setData} disabled={working} />
             <div className="row gap end">
               <span className="muted small">영상 하나에 보통 30~60분 걸리고, 선택한 CLI 구독의 사용량을 씁니다.</span>
               <button className="btn primary big" disabled={working || busy} onClick={generate}>
@@ -160,7 +166,13 @@ export default function ClipEditor() {
             {tab === 'log' && <JobLog jobId={clip.jobId} />}
             {tab === 'brief' && (
               <div>
-                <ClipSetup clip={clip} onPatch={patch} disabled={working} compact />
+                <ClipSetup clip={clip} onPatch={patch} onClip={setData} disabled={working} compact />
+                <div className="row gap end">
+                  <span className="muted small">효과음이나 목소리만 바꿨다면 AI 없이 몇 초 만에 새 버전을 만들 수 있어요.</span>
+                  <button className="btn" disabled={working || busy} onClick={remix}>
+                    소리만 새 버전에 반영
+                  </button>
+                </div>
                 <div className="row gap end">
                   <span className="muted small">대본·기법을 크게 바꿨다면 처음부터 다시 만드세요. 작은 수정은 수정 노트가 빠릅니다.</span>
                   <button className="btn" disabled={working || busy} onClick={() => confirm('처음부터 새로 만들까요? (지금 버전들은 남아 있어요)') && generate()}>
@@ -211,7 +223,19 @@ function TitleInput({ value, onSave }: { value: string; onSave: (v: string) => v
   return <input className="title-input" value={v} onChange={(e) => setV(e.target.value)} onBlur={() => v.trim() && v !== value && onSave(v.trim())} onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()} />;
 }
 
-function ClipSetup({ clip, onPatch, disabled, compact }: { clip: Clip; onPatch: (p: Partial<Clip>) => Promise<void>; disabled?: boolean; compact?: boolean }) {
+function ClipSetup({
+  clip,
+  onPatch,
+  onClip,
+  disabled,
+  compact,
+}: {
+  clip: Clip;
+  onPatch: (p: Partial<Clip>) => Promise<void>;
+  onClip: (c: Clip) => void;
+  disabled?: boolean;
+  compact?: boolean;
+}) {
   const { data: styles } = useResource<Style[]>('/opuscar/styles', ['settings']);
   const [script, setScript] = useState(clip.script);
   const [settings, setSettings] = useState<ClipSettings>(clip.settings);
@@ -250,6 +274,7 @@ function ClipSetup({ clip, onPatch, disabled, compact }: { clip: Clip; onPatch: 
             }}
           />
         </Field>
+        <NarrationPanel clip={clip} script={script} narrator={settings.narrator ?? ''} onNarrator={(v) => setS({ narrator: v })} disabled={disabled} onClip={onClip} />
         <Field label={`사진 (${clip.photos.length})`}>
           <div
             className="photos"
@@ -286,9 +311,6 @@ function ClipSetup({ clip, onPatch, disabled, compact }: { clip: Clip; onPatch: 
               <option value="4:5">4:5 피드 (1080×1350)</option>
             </select>
           </Field>
-          <Field label="길이 (초)" hint="0이면 대본에 맞춰">
-            <input type="number" min={0} max={600} value={settings.targetDuration} disabled={disabled} onChange={(e) => setS({ targetDuration: Number(e.target.value) || 0 })} />
-          </Field>
           <Field label="프레임 (fps)">
             <select value={settings.fps} disabled={disabled} onChange={(e) => setS({ fps: Number(e.target.value) })}>
               {[24, 25, 30, 60].map((f) => (
@@ -304,7 +326,7 @@ function ClipSetup({ clip, onPatch, disabled, compact }: { clip: Clip; onPatch: 
         </div>
         <div className="row gap wrap checks">
           <label>
-            <input type="checkbox" checked={settings.voice} disabled={disabled} onChange={(e) => setS({ voice: e.target.checked })} /> 내레이션(TTS)
+            <input type="checkbox" checked={settings.voice} disabled={disabled} onChange={(e) => setS({ voice: e.target.checked })} /> 내레이션 소리 넣기
           </label>
           <label>
             <input type="checkbox" checked={settings.subtitles} disabled={disabled} onChange={(e) => setS({ subtitles: e.target.checked })} /> 자막

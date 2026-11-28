@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
-import { dirs, getSettings, saveSettings } from './config.ts';
+import { dirs, getSettings, isMaskedSecret, publicSettings, saveSettings } from './config.ts';
 import { db, newId, now } from './store.ts';
 import { sseStream } from './events.ts';
 import { cancelJob, enqueue, isActive, readLog } from './jobs.ts';
@@ -11,9 +11,13 @@ import { frameAt, toolVersion } from './media/ffmpeg.ts';
 import { isYoutubeUrl } from './media/youtube.ts';
 import { listStyles, opuscarStatus, setupOpuscar } from './opuscar.ts';
 import { normCategory, retryAnalysis, sourceDir, startAnalysis, techniqueDir } from './pipelines/analyze.ts';
-import { addPhoto, createClip, deleteClip, generateClip, projectDir, removePhoto, reviseClip, versionFile } from './pipelines/clip.ts';
+import { addPhoto, addSfxFile, createClip, deleteClip, generateClip, projectDir, remixClip, removePhoto, removeSfxFile, reviseClip, versionFile } from './pipelines/clip.ts';
+import { cleanCues, ensureNarration, mixFile, sfxUploadDir, voiceFile } from './pipelines/narration.ts';
+import { builtinSfx } from './media/sfx.ts';
+import { elevenVoices, findEdgeTts, sayVoices } from './media/tts.ts';
+import { EDGE_KO_VOICES } from '../../shared/narration.ts';
 import { createSequence, deleteSequence, previewLayout, renderSequence, reviseSequence, sanitizeEdit, sequenceVersionFile } from './pipelines/sequence.ts';
-import type { Settings, Technique, TimeNote } from '../../shared/types.ts';
+import type { Settings, Technique, TimeNote, TtsEngine, TtsSettings } from '../../shared/types.ts';
 
 const upload = multer({ dest: dirs.uploads, limits: { fileSize: 4 * 1024 * 1024 * 1024 } });
 
@@ -44,7 +48,7 @@ export function apiRouter() {
   r.get('/health', (_q, s) => s.json({ ok: true }));
   r.get('/events', (_q, s) => sseStream(s));
 
-  r.get('/settings', (_q, s) => s.json(getSettings()));
+  r.get('/settings', (_q, s) => s.json(publicSettings()));
   r.put(
     '/settings',
     wrap((q, s) => {
@@ -65,7 +69,23 @@ export function apiRouter() {
             model: typeof a.model === 'string' && a.model.trim() ? a.model.trim() : undefined,
             enabled: a.enabled !== false,
           }));
-      s.json(saveSettings(patch));
+      if (b.tts && typeof b.tts === 'object') {
+        const t = b.tts as Partial<TtsSettings>;
+        const tp: Partial<TtsSettings> = {};
+        if (['auto', 'edge', 'say', 'elevenlabs'].includes(String(t.engine))) tp.engine = t.engine as TtsEngine;
+        for (const k of ['edgeVoice', 'edgeCommand', 'sayVoice', 'elevenlabsVoiceId', 'elevenlabsModel'] as const) if (typeof t[k] === 'string') tp[k] = t[k].trim();
+        if (typeof t.elevenlabsApiKey === 'string' && !isMaskedSecret(t.elevenlabsApiKey)) tp.elevenlabsApiKey = t.elevenlabsApiKey.trim();
+        const num = (v: unknown, lo: number, hi: number) => (v != null && Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : undefined);
+        const rate = num(t.rate, 0.5, 2);
+        const gap = num(t.gap, 0, 5);
+        const sceneGap = num(t.sceneGap, 0, 5);
+        if (rate != null) tp.rate = rate;
+        if (gap != null) tp.gap = gap;
+        if (sceneGap != null) tp.sceneGap = sceneGap;
+        patch.tts = { ...getSettings().tts, ...tp };
+      }
+      saveSettings(patch);
+      s.json(publicSettings());
     }),
   );
 
@@ -84,7 +104,9 @@ export function apiRouter() {
         st.agents.map(async (a) => ({ id: a.id, found: a.command === 'npx' || process.env.MOTIONARY_MOCK_AGENT ? true : !!(await toolVersion(a.command, ['--version'])) })),
       );
       const ffMajor = Number(ffmpeg?.match(/version\s+n?(\d+)/)?.[1] ?? 0);
-      s.json({ node: process.version, ffmpeg, ffmpegOk: ffMajor >= 7, ffprobe, ytdlp, git, python, opuscar: opuscarStatus(), agents });
+      const edge = await findEdgeTts();
+      const tts = { edge: edge ? edge.join(' ') : null, say: process.platform === 'darwin', elevenlabs: !!st.tts.elevenlabsApiKey };
+      s.json({ node: process.version, ffmpeg, ffmpegOk: ffMajor >= 7, ffprobe, ytdlp, git, python, opuscar: opuscarStatus(), agents, tts });
     }),
   );
 
@@ -104,6 +126,25 @@ export function apiRouter() {
     }),
   );
   r.get('/opuscar/styles', (_q, s) => s.json(listStyles()));
+
+  // ---- narration voices and sound effects ----
+  r.get(
+    '/tts/voices',
+    wrap(async (_q, s) => {
+      let elevenlabs: { id: string; label: string }[] = [];
+      let elevenlabsError: string | undefined;
+      try {
+        elevenlabs = await elevenVoices();
+      } catch (e: any) {
+        elevenlabsError = String(e?.message || e);
+      }
+      s.json({ edge: EDGE_KO_VOICES, say: await sayVoices(), elevenlabs, elevenlabsError });
+    }),
+  );
+  r.get(
+    '/sfx/builtin/:id',
+    wrap(async (q, s) => s.sendFile(await builtinSfx(p(q, 'id')))),
+  );
 
   // ---- jobs ----
   r.get('/jobs', (_q, s) =>
@@ -263,6 +304,7 @@ export function apiRouter() {
           if (Array.isArray(b.techniqueIds)) c.techniqueIds = b.techniqueIds.map(String).filter((id: string) => db.techniques.get(id));
           if (b.baseStyle !== undefined) c.baseStyle = str(b.baseStyle) || null;
           if (b.settings && typeof b.settings === 'object') c.settings = { ...c.settings, ...b.settings };
+          if (b.sfx !== undefined) c.sfx = cleanCues(b.sfx);
           if (typeof b.agent === 'string' && b.agent) c.agent = b.agent;
           if (b.draftNotes) c.draftNotes = cleanNotes(b.draftNotes);
         }),
@@ -289,6 +331,34 @@ export function apiRouter() {
   r.delete('/clips/:id/photos/:file', wrap((q, s) => s.json(removePhoto(p(q, 'id'), p(q, 'file')))));
   r.get('/clips/:id/photos/:file', (q, s) => sendIf(s, path.join(projectDir(p(q, 'id')), 'assets', path.basename(p(q, 'file')))));
   r.post('/clips/:id/generate', wrap((q, s) => s.json(generateClip(p(q, 'id')))));
+  r.post('/clips/:id/remix', wrap((q, s) => s.json(remixClip(p(q, 'id')))));
+  // Records (or reuses) the narration and rebuilds the preview mix; the clip's length comes from it.
+  r.post(
+    '/clips/:id/narration',
+    wrap(async (q, s) => {
+      const id = p(q, 'id');
+      db.clips.must(id);
+      s.json(await ensureNarration(id, {}, !!q.body?.force));
+    }),
+  );
+  r.get('/clips/:id/narration/audio', (q, s) => {
+    const id = p(q, 'id');
+    if (!db.clips.get(id)) return s.sendStatus(404);
+    const f = q.query.voice === '1' ? voiceFile(id) : fs.existsSync(mixFile(id)) ? mixFile(id) : voiceFile(id);
+    sendIf(s, f);
+  });
+  r.post(
+    '/clips/:id/sfx-files',
+    upload.array('files', 20),
+    wrap((q, s) => {
+      const id = p(q, 'id');
+      db.clips.must(id);
+      for (const f of (q.files as Express.Multer.File[]) ?? []) addSfxFile(id, f.path, f.originalname);
+      s.json(db.clips.must(id));
+    }),
+  );
+  r.delete('/clips/:id/sfx-files/:file', wrap((q, s) => s.json(removeSfxFile(p(q, 'id'), p(q, 'file')))));
+  r.get('/clips/:id/sfx-files/:file', (q, s) => sendIf(s, path.join(sfxUploadDir(p(q, 'id')), path.basename(p(q, 'file')))));
   r.post(
     '/clips/:id/revise',
     wrap((q, s) => {

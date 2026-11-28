@@ -2,6 +2,7 @@
 
 import { TECHNIQUE_CATEGORIES, type Clip, type Sequence, type Technique, type TimeNote, type LayoutEntry } from '../../shared/types.ts';
 import { fmtTime } from '../../shared/timeline.ts';
+import { cueTime, sfxLabel } from '../../shared/narration.ts';
 
 export const TECHNIQUES_SCHEMA = `{
   "summary": "one paragraph: what the video is and how it is edited overall",
@@ -109,10 +110,30 @@ ${c.baseStyle && styleOk ? `lemo-opuscar style \`${c.baseStyle}\`: follow \`$LIB
 
 ## Format
 - Size ${sizeFor(s.aspect)} at ${s.fps} fps
-- Length: ${s.targetDuration > 0 ? `about ${s.targetDuration} s` : 'what the script needs (usually 15–60 s)'}
-- Narration (TTS): ${s.voice ? 'yes' : 'no'} · Subtitles: ${s.subtitles ? 'yes, burned in' : 'no'} · Music: ${s.music ? 'yes, an original score' : 'no'}
+- Length: ${c.narration ? `exactly ${c.narration.duration.toFixed(2)} s (set by the recorded narration; window.DUR = ${c.narration.duration.toFixed(2)})` : 'what the script needs (usually 15–60 s)'}
+- Subtitles: ${s.subtitles ? 'yes, burned in' : 'no'} · Music: ${s.music ? 'yes, an original score, kept low under the voice (around -20 dB)' : 'no'}
 - Language: ${s.language}
-${s.direction.trim() ? `\n## Extra direction\n${s.direction.trim()}\n` : ''}`;
+${narrationSection(c)}${s.direction.trim() ? `\n## Extra direction\n${s.direction.trim()}\n` : ''}`;
+}
+
+function narrationSection(c: Clip) {
+  const n = c.narration;
+  if (!n) return '';
+  const cues = (c.sfx ?? [])
+    .map((x) => ({ t: cueTime(x, n.lines), label: sfxLabel(x.sound, c.sfxFiles) }))
+    .filter((x): x is { t: number; label: string } => x.t != null && x.t < n.duration)
+    .sort((a, b) => a.t - b.t);
+  return `
+## Narration (already recorded by Motionary)
+${c.settings.voice ? 'The script has been read aloud by TTS.' : 'The voice is turned off for this clip, but the reading still sets the pace and the subtitle timing.'} The clip is exactly ${n.duration.toFixed(2)} s long. Line timings (seconds):
+
+${n.lines.map((l) => `- ${l.start.toFixed(2)}–${l.end.toFixed(2)}${l.sceneStart ? ' (new scene)' : ''}: ${l.text}`).join('\n')}
+${cues.length ? `\nSound effects Motionary adds (sync the picture to them: a hit, a pop-in, a cut):\n\n${cues.map((x) => `- ${x.t.toFixed(2)} s: ${x.label}`).join('\n')}\n` : ''}
+The same timings are in \`narration/narration.json\`${c.settings.voice ? '; \`narration/narration.wav\` is the voice, to listen to' : ''}.
+Motionary lays the narration and the sound effects over \`out/clip.mp4\` itself after your build. So:
+- Do not record a voice of your own (no TTS tools) and do not mix \`narration.wav\` or sound effects into \`out/clip.mp4\`. Its audio is music and ambience only (or silent).
+- Time scenes, captions and subtitles to the lines above. Subtitles show each line from its start to its end.
+`;
 }
 
 export function clipInstructions(c: Clip, lib: string) {
@@ -135,6 +156,7 @@ Skip the library's brief questions and storyboard stop: BRIEF.md is the brief. W
 - \`BRIEF.md\`: script, photos, chosen techniques, format.
 - \`assets/\`: the user's photos. Use them as they are (cropped, framed, animated); don't redraw them.
 - \`techniques/*.md\`: technique skills taken from real videos. Apply every one of them where it fits the script, and say in timeline.json where each is used.
+- \`narration/narration.json\` (when the script has text): the narration Motionary recorded, with the time of every line and sound effect. It fixes the clip's length.
 
 ## Deliverables (all in this folder)
 1. \`index.html\` with \`window.DUR\`, \`window.render(t)\` (deterministic), \`window.READY\`, and \`window.TEXTS\` if there is text: the library's page contract. Size ${size}.
@@ -143,7 +165,7 @@ Skip the library's brief questions and storyboard stop: BRIEF.md is the brief. W
 4. Run \`sh build.sh\` and check \`out/clip.mp4\` exists and plays to the end (\`ffprobe\`). Look at a few stills before you finish.
 
 ## Revisions
-Later turns bring revision notes with times in seconds on the current clip (also written to \`revisions/rNN/NOTES.md\`, with a still at each time). Change only what the notes ask for, keep everything else identical, update timeline.json if the timing moves, then re-run \`sh build.sh\` so \`out/clip.mp4\` is the new version.
+Later turns bring revision notes with times in seconds on the current clip (also written to \`revisions/rNN/NOTES.md\`, with a still at each time). Change only what the notes ask for, keep everything else identical, update timeline.json if the timing moves, then re-run \`sh build.sh\` so \`out/clip.mp4\` is the new version. If the user changed the script, BRIEF.md and \`narration/narration.json\` hold the new narration timing and length: follow them.
 
 Finish each turn with one short line saying what you made or changed.
 `;

@@ -9,6 +9,7 @@ import { run } from '../proc.ts';
 import { libPath, opuscarStatus, styleExists } from '../opuscar.ts';
 import { clipBrief, clipInstructions, clipRevisionPrompt, clipStartPrompt, notesText, techniqueDoc, techniqueFiles } from '../prompts.ts';
 import { techniqueDir } from './analyze.ts';
+import { ensureNarration, muxClip, sfxUploadDir } from './narration.ts';
 import type { Clip, ClipSettings, ClipVersion, TimeNote, TimelineSegment } from '../../../shared/types.ts';
 
 export const clipDir = (id: string) => path.join(dirs.clips, id);
@@ -19,8 +20,8 @@ const pad = (n: number) => String(n).padStart(2, '0');
 export const DEFAULT_CLIP_SETTINGS: ClipSettings = {
   aspect: '16:9',
   fps: 24,
-  targetDuration: 0,
   voice: true,
+  narrator: '',
   subtitles: true,
   music: true,
   language: '한국어',
@@ -37,6 +38,9 @@ export function createClip(input: Partial<Clip>): Clip {
     techniqueIds: input.techniqueIds ?? [],
     baseStyle: input.baseStyle ?? null,
     settings: { ...DEFAULT_CLIP_SETTINGS, language: s.language, ...(input.settings ?? {}) },
+    narration: null,
+    sfx: [],
+    sfxFiles: [],
     agent: input.agent || s.defaultAgent,
     status: 'draft',
     versions: [],
@@ -64,6 +68,28 @@ export function removePhoto(clipId: string, file: string) {
   return db.clips.update(clipId, (v) => (v.photos = v.photos.filter((p) => p.file !== file)));
 }
 
+export function addSfxFile(clipId: string, tmpPath: string, originalName: string) {
+  const ext = (path.extname(originalName) || '.wav').toLowerCase();
+  if (!/^\.(wav|mp3|m4a|aac|aif|aiff|flac|ogg|caf)$/.test(ext)) {
+    fs.rmSync(tmpPath, { force: true });
+    throw Object.assign(new Error('오디오 파일(wav, mp3, m4a, aiff, flac, ogg)만 올릴 수 있어요'), { status: 400 });
+  }
+  const file = `sfx_${newId()}${ext}`;
+  const dest = path.join(sfxUploadDir(clipId), file);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.renameSync(tmpPath, dest);
+  return db.clips.update(clipId, (v) => (v.sfxFiles = [...(v.sfxFiles ?? []), { file, name: originalName }]));
+}
+
+export function removeSfxFile(clipId: string, file: string) {
+  const name = path.basename(file);
+  fs.rmSync(path.join(sfxUploadDir(clipId), name), { force: true });
+  return db.clips.update(clipId, (v) => {
+    v.sfxFiles = (v.sfxFiles ?? []).filter((f) => f.file !== name);
+    v.sfx = (v.sfx ?? []).filter((c) => c.sound !== `file:${name}`);
+  });
+}
+
 function assertIdle(c: Clip) {
   if (isActive(c.jobId)) throw Object.assign(new Error('이미 작업 중인 클립입니다'), { status: 409 });
 }
@@ -78,6 +104,31 @@ export function generateClip(clipId: string): Clip {
     v.status = 'queued';
     v.error = undefined;
     v.agentSessionId = undefined;
+  });
+}
+
+/** Re-lays the current narration and sound effects over the latest render, without the agent. */
+export function remixClip(clipId: string): Clip {
+  const c = db.clips.must(clipId);
+  assertIdle(c);
+  if (!c.versions.length || !fs.existsSync(outFile(clipId))) throw Object.assign(new Error('아직 만들어진 영상이 없습니다'), { status: 400 });
+  const job = enqueue('clip.remix', `소리 다시 입히기: ${c.title}`, clipId, async (ctx) => {
+    try {
+      db.clips.update(clipId, (v) => (v.status = 'working'));
+      await narrate(ctx, clipId);
+      await saveVersion(ctx, clipId, []);
+    } catch (e: any) {
+      db.clips.update(clipId, (v) => {
+        v.status = v.versions.length ? 'ready' : 'error';
+        v.error = String(e?.message || e);
+      });
+      throw e;
+    }
+  });
+  return db.clips.update(clipId, (v) => {
+    v.jobId = job.id;
+    v.status = 'queued';
+    v.error = undefined;
   });
 }
 
@@ -133,6 +184,16 @@ export function prepareProject(clipId: string) {
 }
 
 const outFile = (clipId: string) => path.join(projectDir(clipId), 'out', 'clip.mp4');
+/** out/clip.mp4 (the agent's render: picture and music) with the narration and sound effects laid on. */
+const finalFile = (clipId: string) => path.join(projectDir(clipId), 'out', 'final.mp4');
+
+async function narrate(ctx: JobContext, clipId: string) {
+  ctx.stage('내레이션 녹음 중');
+  const c = await ensureNarration(clipId, { log: (t) => ctx.log('info', t), signal: ctx.signal });
+  if (c.narration) ctx.log('info', `클립 길이: ${c.narration.duration.toFixed(2)}초 (내레이션 기준)`);
+  else ctx.log('info', '대본이 없어서 내레이션 없이 만들어요 (길이는 AI가 정해요)');
+  return c;
+}
 const mtime = (f: string) => {
   try {
     return fs.statSync(f).mtimeMs;
@@ -172,9 +233,12 @@ function readSegments(dir: string, duration: number): TimelineSegment[] {
 
 async function saveVersion(ctx: JobContext, clipId: string, notes: TimeNote[]): Promise<ClipVersion> {
   const dir = projectDir(clipId);
-  const out = outFile(clipId);
+  const raw = outFile(clipId);
+  if (!((await probe(raw)).duration > 0)) throw new Error('out/clip.mp4를 읽을 수 없습니다');
+  ctx.stage('내레이션과 효과음 입히는 중');
+  const out = finalFile(clipId);
+  await muxClip(db.clips.must(clipId), raw, out, { log: (t) => ctx.log('info', t), signal: ctx.signal });
   const info = await probe(out);
-  if (!(info.duration > 0)) throw new Error('out/clip.mp4를 읽을 수 없습니다');
   const c = db.clips.must(clipId);
   const n = (c.versions[c.versions.length - 1]?.n ?? 0) + 1;
   const file = `v${pad(n)}.mp4`;
@@ -194,6 +258,7 @@ async function generate(ctx: JobContext, clipId: string) {
   try {
     db.clips.update(clipId, (v) => (v.status = 'working'));
     if (!opuscarStatus().installed) throw new Error('lemo-opuscar 라이브러리가 설치되어 있지 않습니다. 설정에서 먼저 설치해 주세요.');
+    await narrate(ctx, clipId);
     ctx.stage('프로젝트 준비 중');
     const { dir, refs, photos } = prepareProject(clipId);
     fs.rmSync(path.join(dir, 'out', 'clip.mp4'), { force: true });
@@ -244,7 +309,8 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
     const text = notesText(notes);
     fs.writeFileSync(path.join(rdir, 'NOTES.md'), `# Revision ${round}\n\n${text}\n`);
     fs.appendFileSync(path.join(dir, 'REVISIONS.md'), `\n## Round ${round} (v${pad(last.n)} → next)\n\n${text}\n`);
-    // Keep the brief current in case the user edited the clip's settings.
+    // Keep the narration and brief current in case the user edited the script or settings.
+    await narrate(ctx, clipId);
     prepareProject(clipId);
     const before = mtime(outFile(clipId));
     ctx.stage('AI가 수정 사항을 반영하는 중');

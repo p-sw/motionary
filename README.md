@@ -31,6 +31,7 @@ API 키를 쓰지 않습니다. 이 컴퓨터에 **로그인된 CLI**를 [Agent 
 - Node 20+
 - ffmpeg / ffprobe (lemo-opuscar 렌더링에는 **ffmpeg 7 이상**)
 - Python 3.11+ (또는 uv): lemo-opuscar의 음성·음악 도구용
+- 내레이션: [edge-tts](https://github.com/rany2/edge-tts) (설치하기에서 "음성(TTS) 도구 포함"을 고르면 lemo-opuscar 안에 깔려요, 또는 `pipx install edge-tts`). Mac이면 인터넷이 안 될 때 내장 `say`로 대신 읽어요. ElevenLabs는 설정에 API 키를 넣으면 쓸 수 있어요.
 - git
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp): 유튜브 분석용 (`brew install yt-dlp` 또는 `pipx install yt-dlp`)
 - 위 표의 CLI 중 하나 이상, 로그인된 상태
@@ -54,7 +55,9 @@ npm start          # http://127.0.0.1:5317
 ## 사용 흐름
 
 1. **라이브러리**에서 유튜브 링크를 붙여 넣고 "분석해서 기법 만들기". 장면 나누기(ffmpeg) → 장면별 프레임·미리보기 → AI 분석 순서로 진행되고, 진행 상황은 오른쪽 위 "작업"과 각 카드의 "기록"에서 실시간으로 볼 수 있어요.
-2. **만들기 → 새 클립**: 대본, 사진, 기법(순서대로 전달), 바탕 스타일(선택), 비율·길이·내레이션·자막·음악을 정하고 "영상 만들기". 영상 하나에 보통 30~60분 걸립니다.
+2. **만들기 → 새 클립**: 대본, 사진, 기법(순서대로 전달), 바탕 스타일(선택), 비율·내레이션·자막·음악을 정하고 "영상 만들기". 영상 하나에 보통 30~60분 걸립니다.
+   - **길이는 내레이션이 정해요.** Motionary가 먼저 대본을 문장 단위로 TTS로 읽고(`[장면 N]`은 조금 더 쉬고, 다른 `[...]`·`(...)` 메모는 읽지 않아요), 읽는 시간이 그대로 클립 길이가 됩니다. 문장별 시간은 에이전트에게 전달돼 자막과 장면을 맞추고, 에이전트는 그림과 음악만 렌더링합니다. 그 위에 Motionary가 내레이션과 효과음을 입혀요.
+   - **효과음**: 내레이션 칸에서 문장마다 "+ 효과음"으로 붙이고(문장 시작 기준 몇 초 뒤, 크기), 기본 효과음 9종(휙, 뿅, 띵, 셔터, 쿵 등, ffmpeg로 합성) 또는 직접 올린 파일을 고릅니다. 대본을 고쳐도 효과음은 그 문장을 따라 움직여요. 영상을 만든 뒤 효과음·목소리만 바꿨다면 "소리만 새 버전에 반영"으로 AI 없이 몇 초 만에 새 버전이 나옵니다.
 3. 결과를 보며 고칠 곳에서 **N**(또는 "+ 수정 노트"). **I/O**로 구간을 잡을 수 있고, **←/→**로 프레임 단위 이동. 노트를 다 쓰면 "AI에게 수정 요청" → 새 버전. 이전 버전은 그대로 남아 비교할 수 있어요. "코드 미리보기" 탭은 AI가 만든 `index.html`을 플레이어 시간에 맞춰 바로 그려 줍니다.
 4. **합치기 → 새 합치기**: 완성된 클립을 추가하고 순서·버전·자르기·전환을 정한 뒤 "합치기". 합친 영상에서도 같은 방식으로 수정 노트를 남기면, 노트마다 어느 클립의 몇 초로 전달되는지 표시됩니다.
 
@@ -64,7 +67,8 @@ npm start          # http://127.0.0.1:5317
 server/   Express + TypeScript (tsx로 실행)
   src/acp/       ACP 클라이언트 (stdio JSON-RPC), 에이전트 세션 관리
   src/pipelines/ analyze (유튜브 → 기법), clip (생성·수정), sequence (합치기·수정)
-  src/media/     ffmpeg (장면 감지, 프레임, 정규화, 크로스페이드 결합), yt-dlp
+  src/media/     ffmpeg (장면 감지, 프레임, 정규화, 크로스페이드 결합), yt-dlp, tts (Edge / say / ElevenLabs), sfx (기본 효과음)
+  src/pipelines/narration.ts  대본 녹음, 효과음 믹스, 렌더 위에 소리 입히기
   src/prompts.ts 에이전트에게 주는 지시문과 프로젝트 파일 (MOTIONARY.md, BRIEF.md, 기법 스킬)
 web/      React + Vite (라이브러리, 만들기 에디터, 합치기 에디터, 설정)
 shared/   공용 타입, 타임라인 계산 (합친 영상 시간 ↔ 클립 시간)
@@ -79,4 +83,4 @@ npm test           # 빠른 단위 테스트 (타임라인 계산, 파서, 모�
 npm run test:e2e   # 로컬 전용: 실제 서버 + ffmpeg + 모의 ACP 에이전트로 분석 → 생성 → 수정 → 합치기 → 수정 전체 흐름
 ```
 
-CLI 없이 화면을 둘러보려면 모의 에이전트로 띄울 수 있어요: `MOTIONARY_MOCK_AGENT=server/test/fixtures/mock-agent.mjs npm start`.
+CLI 없이 화면을 둘러보려면 모의 에이전트로 띄울 수 있어요: `MOTIONARY_MOCK_AGENT=server/test/fixtures/mock-agent.mjs npm start`. 인터넷 없이 내레이션 흐름만 보려면 `MOTIONARY_TTS_FAKE=1`을 함께 주면 TTS 대신 길이만 맞춘 음을 씁니다.
