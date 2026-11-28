@@ -1,0 +1,158 @@
+// End-to-end: the real server with the mock ACP agent and real ffmpeg.
+// Local only (slow-ish, needs ffmpeg): npm run test:e2e
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const serverDir = path.resolve(here, '../..');
+const PORT = 5400 + Math.floor(Math.random() * 400);
+const base = `http://127.0.0.1:${PORT}/api`;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'motionary-e2e-'));
+
+// A stand-in library folder, so clip generation doesn't refuse to start.
+const lib = path.join(tmp, 'lib');
+fs.mkdirSync(path.join(lib, 'core'), { recursive: true });
+fs.writeFileSync(path.join(lib, 'DIRECTOR.md'), '# d');
+fs.writeFileSync(path.join(lib, 'TECHNIQUE.md'), '# t');
+
+const api = async (method: string, url: string, body?: unknown) => {
+  const r = await fetch(base + url, {
+    method,
+    headers: body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+    body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(`${method} ${url}: ${j.error}`);
+  return j;
+};
+
+async function waitJob(id: string) {
+  for (let i = 0; i < 600; i++) {
+    const j = await api('GET', `/jobs/${id}`);
+    if (['done', 'error', 'cancelled'].includes(j.status)) {
+      if (j.status !== 'done') {
+        const log = await api('GET', `/jobs/${id}/log`);
+        throw new Error(`job ${j.type} ${j.status}: ${j.error}\n${log.slice(-10).map((e: any) => e.text).join('\n')}`);
+      }
+      return j;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error('timeout');
+}
+
+let server: ReturnType<typeof spawn>;
+
+test.before(async () => {
+  server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    cwd: serverDir,
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      MOTIONARY_DATA: path.join(tmp, 'data'),
+      MOTIONARY_MOCK_AGENT: path.join(serverDir, 'test/fixtures/mock-agent.mjs'),
+      MOTIONARY_OPUSCAR: lib,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  server.stderr!.on('data', (d) => process.stderr.write(d));
+  for (let i = 0; i < 100; i++) {
+    try {
+      await fetch(base + '/health');
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  throw new Error('server did not start');
+});
+
+test.after(() => {
+  server?.kill();
+});
+
+test('analyze → library → create → revise → merge → revise', async () => {
+  // A 9 s video with three hard cuts.
+  const video = path.join(tmp, 'in.mp4');
+  execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=24:d=3',
+    '-f', 'lavfi', '-i', 'color=c=white:s=320x180:r=24:d=3',
+    '-f', 'lavfi', '-i', 'color=c=0x404040:s=320x180:r=24:d=3',
+    '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1[v]', '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', video,
+  ]);
+
+  // 1. Analysis
+  const fd = new FormData();
+  fd.append('file', new Blob([fs.readFileSync(video)]), 'in.mp4');
+  const src = await api('POST', '/sources', fd);
+  await waitJob(src.jobId);
+  const done = await api('GET', `/sources/${src.id}`);
+  assert.equal(done.status, 'done');
+  assert.equal(done.scenes.length, 3);
+  const techs = await api('GET', '/techniques');
+  assert.equal(techs.length, 3);
+  assert.ok(techs.every((t: any) => t.hasThumb && t.hasPreview));
+
+  // Library CRUD
+  const edited = await api('PUT', `/techniques/${techs[0].id}`, { name: '바뀐 이름', tags: ['a', 'b'] });
+  assert.equal(edited.name, '바뀐 이름');
+  const manual = await api('POST', '/techniques', { name: '직접 만든 기법', category: 'camera' });
+  await api('DELETE', `/techniques/${manual.id}`);
+  assert.equal((await api('GET', '/techniques')).length, 3);
+
+  // 2. Create a clip
+  let clip = await api('POST', '/clips', { title: '테스트 클립', script: '안녕하세요', techniqueIds: [techs[0].id, techs[1].id] });
+  const photo = path.join(tmp, 'p.jpg');
+  execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=yellow:s=64x64', '-frames:v', '1', photo]);
+  const pf = new FormData();
+  pf.append('files', new Blob([fs.readFileSync(photo)]), 'photo.jpg');
+  clip = await api('POST', `/clips/${clip.id}/photos`, pf);
+  assert.equal(clip.photos.length, 1);
+  clip = await api('POST', `/clips/${clip.id}/generate`);
+  await waitJob(clip.jobId);
+  clip = await api('GET', `/clips/${clip.id}`);
+  assert.equal(clip.status, 'ready');
+  assert.equal(clip.versions.length, 1);
+  assert.equal(clip.versions[0].segments.length, 2);
+  const brief = fs.readFileSync(path.join(tmp, 'data/clips', clip.id, 'project/BRIEF.md'), 'utf8');
+  assert.ok(brief.includes('바뀐 이름'));
+
+  // Revise with a time note
+  clip = await api('POST', `/clips/${clip.id}/revise`, { notes: [{ start: 1.2, text: '글자를 더 크게' }] });
+  await waitJob(clip.jobId);
+  clip = await api('GET', `/clips/${clip.id}`);
+  assert.equal(clip.versions.length, 2);
+  assert.ok(Math.abs(clip.versions[1].duration - 4) < 0.3);
+  assert.ok(fs.existsSync(path.join(tmp, 'data/clips', clip.id, 'project/revisions/r01/NOTES.md')));
+
+  // 3. Merge the clip twice with a crossfade
+  let seq = await api('POST', '/sequences', { title: '합치기', clipIds: [clip.id, clip.id] });
+  seq = await api('PUT', `/sequences/${seq.id}`, { items: seq.items, transitions: [{ type: 'crossfade', duration: 0.5 }], output: { width: 640, height: 360, fps: 24 } });
+  assert.equal(seq.layout.length, 2);
+  seq = await api('POST', `/sequences/${seq.id}/render`);
+  await waitJob(seq.jobId);
+  seq = await api('GET', `/sequences/${seq.id}`);
+  assert.equal(seq.versions.length, 1);
+  assert.ok(Math.abs(seq.versions[0].duration - 7.5) < 0.3, `duration ${seq.versions[0].duration}`);
+
+  // Revise: one note inside the second item (routes to the clip), one on the edit.
+  seq = await api('POST', `/sequences/${seq.id}/revise`, {
+    notes: [
+      { start: 5, text: '색을 바꿔 주세요' },
+      { start: 3.6, text: '전환을 부드럽게', scope: 'sequence' },
+    ],
+  });
+  await waitJob(seq.jobId);
+  seq = await api('GET', `/sequences/${seq.id}`);
+  assert.equal(seq.versions.length, 2);
+  clip = await api('GET', `/clips/${clip.id}`);
+  assert.equal(clip.versions.length, 3);
+  assert.equal(clip.versions[2].notes[0].start, 1.5); // 5 s merged → 1.5 s into the second item
+  assert.ok(seq.transitions.every((t: any) => t.type === 'crossfade' && t.duration === 0.4));
+});

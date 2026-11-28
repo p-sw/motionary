@@ -1,0 +1,252 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getSettings, runtimeAgent } from '../config.ts';
+import type { JobContext } from '../jobs.ts';
+import { AcpClient, AuthRequiredError, contentText, type ContentBlock, type SessionUpdate } from './client.ts';
+import type { AgentProvider } from '../../../shared/types.ts';
+
+export function getAgent(id?: string): AgentProvider {
+  const s = getSettings();
+  const want = id || s.defaultAgent;
+  const a = s.agents.find((x) => x.id === want) ?? s.agents.find((x) => x.id === s.defaultAgent) ?? s.agents[0];
+  if (!a) throw new Error('설정된 에이전트가 없습니다');
+  if (!a.enabled) throw new Error(`${a.label} 에이전트가 꺼져 있습니다 (설정에서 켜 주세요)`);
+  return runtimeAgent(a);
+}
+
+interface Live {
+  client: AcpClient;
+  agentId: string;
+  sessionId: string;
+  cwd: string;
+  timer: NodeJS.Timeout | null;
+}
+
+/** Agent sessions kept alive between a clip's first render and its revisions. */
+const pool = new Map<string, Live>();
+const IDLE_MS = 30 * 60 * 1000;
+
+function park(key: string, live: Live) {
+  if (live.timer) clearTimeout(live.timer);
+  live.timer = setTimeout(() => {
+    live.client.close();
+    pool.delete(key);
+  }, IDLE_MS);
+  live.timer.unref();
+  pool.set(key, live);
+}
+
+export function dropSession(key: string) {
+  const l = pool.get(key);
+  if (l) {
+    l.client.close();
+    if (l.timer) clearTimeout(l.timer);
+    pool.delete(key);
+  }
+}
+
+export function closeAllSessions() {
+  for (const k of [...pool.keys()]) dropSession(k);
+}
+
+export interface AgentTaskOptions {
+  agentId?: string;
+  cwd: string;
+  prompt: string;
+  images?: string[];
+  /** Reuse the live session under this key (and keep it alive afterwards). */
+  sessionKey?: string;
+  /** A previous session id to resume with session/load when no live session exists. */
+  resumeSessionId?: string;
+}
+
+export interface AgentTaskResult {
+  sessionId: string;
+  text: string;
+  stopReason: string;
+  resumed: boolean;
+}
+
+function attachLogging(client: AcpClient, ctx: JobContext) {
+  let msgBuf = '';
+  let thoughtBuf = '';
+  let flushTimer: NodeJS.Timeout | null = null;
+  const titles = new Map<string, string>();
+  let fullText = '';
+  const flush = () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = null;
+    if (thoughtBuf) ctx.log('thought', thoughtBuf);
+    if (msgBuf) ctx.log('message', msgBuf);
+    msgBuf = thoughtBuf = '';
+  };
+  const later = () => {
+    if (!flushTimer) flushTimer = setTimeout(flush, 500);
+  };
+  const onUpdate = (_sid: string, u: SessionUpdate) => {
+    switch (u.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const t = contentText(u.content);
+        msgBuf += t;
+        fullText += t;
+        later();
+        break;
+      }
+      case 'agent_thought_chunk':
+        thoughtBuf += contentText(u.content);
+        later();
+        break;
+      case 'tool_call': {
+        flush();
+        const title = u.title || u.kind || 'tool';
+        titles.set(u.toolCallId, title);
+        ctx.log('tool', `${title}${u.status && u.status !== 'pending' ? ` · ${u.status}` : ''}`, u.toolCallId);
+        break;
+      }
+      case 'tool_call_update': {
+        const title = u.title || titles.get(u.toolCallId) || 'tool';
+        titles.set(u.toolCallId, title);
+        if (u.status || u.title) {
+          const extra = u.status === 'failed' ? ` — ${contentText(u.content).slice(0, 300)}` : '';
+          ctx.log('tool', `${title}${u.status ? ` · ${u.status}` : ''}${extra}`, u.toolCallId);
+        }
+        break;
+      }
+      case 'plan': {
+        flush();
+        const entries: any[] = u.entries ?? [];
+        const mark = (s: string) => (s === 'completed' ? '✓' : s === 'in_progress' ? '✱' : '○');
+        ctx.log('plan', entries.map((e) => `${mark(e.status)} ${e.content}`).join('\n'), 'plan');
+        break;
+      }
+    }
+  };
+  const onStderr = (l: string) => ctx.log('stderr', l.slice(0, 2000));
+  const onPerm = (title: string, opt: string) => ctx.log('info', `권한 자동 승인: ${title || '도구 사용'} (${opt})`);
+  client.on('update', onUpdate);
+  client.on('stderr', onStderr);
+  client.on('permission', onPerm);
+  return {
+    text: () => fullText,
+    reset: () => (fullText = ''),
+    detach() {
+      flush();
+      client.off('update', onUpdate);
+      client.off('stderr', onStderr);
+      client.off('permission', onPerm);
+    },
+  };
+}
+
+function imageBlocks(files: string[]): ContentBlock[] {
+  const out: ContentBlock[] = [];
+  for (const f of files) {
+    try {
+      const ext = path.extname(f).toLowerCase();
+      const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      out.push({ type: 'image', data: fs.readFileSync(f).toString('base64'), mimeType, uri: 'file://' + f });
+    } catch {}
+  }
+  return out;
+}
+
+/** Runs one prompt turn on a local CLI agent over ACP, streaming its work into the job log. */
+export async function runAgentTask(ctx: JobContext, o: AgentTaskOptions): Promise<AgentTaskResult> {
+  const agent = getAgent(o.agentId);
+  let live = o.sessionKey ? pool.get(o.sessionKey) : undefined;
+  if (live && (!live.client.alive || live.agentId !== agent.id || live.cwd !== o.cwd)) {
+    dropSession(o.sessionKey!);
+    live = undefined;
+  }
+  let resumed = !!live;
+  let client: AcpClient;
+  let sessionId: string;
+  if (live) {
+    if (live.timer) clearTimeout(live.timer);
+    client = live.client;
+    sessionId = live.sessionId;
+    ctx.log('info', `${agent.label} 세션을 이어서 사용합니다`);
+  } else {
+    ctx.log('cmd', `${agent.command} ${agent.args.join(' ')}`);
+    client = new AcpClient({ command: agent.command, args: agent.args, cwd: o.cwd, env: agent.env });
+    const early = attachLogging(client, ctx);
+    try {
+      const init = await client.start();
+      const name = init.agentInfo?.title || init.agentInfo?.name || agent.label;
+      ctx.log('info', `${name}${init.agentInfo?.version ? ' ' + init.agentInfo.version : ''} 연결됨 (ACP v${init.protocolVersion})`);
+      if (o.resumeSessionId && (await client.loadSession(o.resumeSessionId, o.cwd, agent.preferredModes))) {
+        sessionId = o.resumeSessionId;
+        resumed = true;
+        ctx.log('info', '이전 세션을 불러왔습니다');
+      } else {
+        sessionId = (await client.newSession(o.cwd, agent.preferredModes)).sessionId;
+      }
+    } catch (e) {
+      early.detach();
+      client.kill();
+      if (e instanceof AuthRequiredError)
+        throw new Error(`${agent.label}에 로그인되어 있지 않습니다. 터미널에서 CLI에 먼저 로그인해 주세요. (${e.message})`);
+      throw e;
+    }
+    early.detach();
+  }
+
+  const logging = attachLogging(client, ctx);
+  const onAbort = () => {
+    client.cancel(sessionId);
+    setTimeout(() => client.kill(), 5000).unref();
+  };
+  ctx.signal.addEventListener('abort', onAbort, { once: true });
+  const blocks: ContentBlock[] = [{ type: 'text', text: o.prompt }];
+  if (o.images?.length && client.supportsImages()) blocks.push(...imageBlocks(o.images));
+  let stopReason = 'end_turn';
+  try {
+    const r = await client.prompt(sessionId, blocks);
+    stopReason = r?.stopReason ?? 'end_turn';
+  } catch (e) {
+    logging.detach();
+    ctx.signal.removeEventListener('abort', onAbort);
+    if (o.sessionKey) dropSession(o.sessionKey);
+    else client.kill();
+    throw e;
+  }
+  logging.detach();
+  ctx.signal.removeEventListener('abort', onAbort);
+  ctx.check();
+  ctx.log('info', `에이전트 응답 종료 (${stopReason})`);
+  if (o.sessionKey) park(o.sessionKey, { client, agentId: agent.id, sessionId, cwd: o.cwd, timer: null });
+  else client.close();
+  if (stopReason === 'refusal') throw new Error('에이전트가 요청을 거절했습니다');
+  return { sessionId, text: logging.text(), stopReason, resumed };
+}
+
+/** Connects to an agent and opens a session, to check it is installed and signed in. */
+export async function testAgent(ctx: JobContext, agentId: string, withPrompt: boolean) {
+  const found = getSettings().agents.find((a) => a.id === agentId);
+  if (!found) throw new Error(`알 수 없는 에이전트: ${agentId}`);
+  const agent = runtimeAgent(found);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'motionary-test-'));
+  const client = new AcpClient({ command: agent.command, args: agent.args, cwd: dir, env: agent.env });
+  const logging = attachLogging(client, ctx);
+  ctx.log('cmd', `${agent.command} ${agent.args.join(' ')}`);
+  try {
+    const init = await client.start();
+    ctx.log('info', `연결됨: ${init.agentInfo?.title || init.agentInfo?.name || agent.label} ${init.agentInfo?.version ?? ''}`);
+    ctx.log('info', `이미지 입력: ${client.supportsImages() ? '지원' : '미지원'} · 세션 불러오기: ${init.agentCapabilities?.loadSession ? '지원' : '미지원'}`);
+    if (init.authMethods?.length) ctx.log('info', `로그인 방식: ${init.authMethods.map((m) => m.id).join(', ')}`);
+    const s = await client.newSession(dir, agent.preferredModes);
+    ctx.log('info', `세션 생성 성공${s.modes ? ` · 모드: ${s.modes.availableModes.map((m) => m.id).join(', ')}` : ''}`);
+    if (withPrompt) {
+      const r = await client.prompt(s.sessionId, [{ type: 'text', text: 'Reply with exactly: OK' }]);
+      ctx.log('info', `응답 완료 (${r.stopReason}): ${logging.text().trim().slice(0, 200)}`);
+    }
+  } catch (e) {
+    if (e instanceof AuthRequiredError) throw new Error(`${agent.label} 로그인이 필요합니다. 터미널에서 CLI에 로그인해 주세요. (${e.message})`);
+    throw e;
+  } finally {
+    logging.detach();
+    client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}

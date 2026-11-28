@@ -1,0 +1,20 @@
+{
+  "name": "motionary",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local web app: turn YouTube videos into reusable video techniques, then make and edit videos with them using your logged-in coding agents (Claude Code, Codex, Antigravity) over ACP.",
+  "engines": { "node": ">=20" },
+  "workspaces": ["server", "web"],
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c blue,magenta \"npm:dev -w server\" \"npm:dev -w web\"",
+    "build": "npm run build -w web",
+    "start": "npm run start -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "test": "npm test -w server",
+    "test:e2e": "npm run test:e2e -w server"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.7"
+  }
+}
