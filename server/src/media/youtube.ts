@@ -39,13 +39,24 @@ export function parseYtDlpProgress(line: string): DownloadProgress | null {
   return { percent, size: known(m[2]), speed: known(m[3]), eta: known(m[4]) };
 }
 
-/** Downloads the video (≤720p), its info and its subtitles with yt-dlp. */
+/** yt-dlp `--download-sections` value for [start, end) seconds, e.g. "*179-209". */
+export function sectionArg(start: number, end: number) {
+  const f = (v: number) => String(Math.round(v * 1000) / 1000);
+  return `*${f(Math.max(0, start))}-${f(end)}`;
+}
+
+/**
+ * Downloads the video (≤720p), its info and its subtitles with yt-dlp.
+ * With `section`, only that part of the video is fetched (cut on exact frames);
+ * subtitles keep the full video's timing.
+ */
 export async function downloadYoutube(
   url: string,
   dir: string,
   onLine: (l: string) => void,
   signal?: AbortSignal,
   onProgress?: (p: DownloadProgress & { part: number }) => void,
+  section?: { start: number; end: number },
 ): Promise<Downloaded> {
   fs.mkdirSync(dir, { recursive: true });
   const ffmpegDir = path.dirname(getSettings().ffmpegPath);
@@ -68,6 +79,7 @@ export async function downloadYoutube(
     '--ignore-errors',
   ];
   if (ffmpegDir && ffmpegDir !== '.') args.push('--ffmpeg-location', ffmpegDir);
+  if (section) args.push('--download-sections', sectionArg(section.start, section.end), '--force-keyframes-at-cuts');
   args.push(url);
   // yt-dlp fetches video and audio one after the other; each "Destination:" starts a new part.
   let part = 0;

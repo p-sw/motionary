@@ -190,3 +190,65 @@ test('analyze → library → create → revise → merge → revise', async () 
   assert.equal(clip.versions.length, 4);
   assert.ok(Math.abs(clip.versions[3].duration - D) < 0.1);
 });
+
+test('time range → fixed slices → common + per-slice techniques → edit → sample render', async () => {
+  // 9 s, a new colour every 3 s.
+  const video = path.join(tmp, 'range.mp4');
+  execFileSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=3',
+    '-f', 'lavfi', '-i', 'color=c=green:s=320x180:r=24:d=3',
+    '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=3',
+    '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1[v]', '-map', '[v]', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', video,
+  ]);
+  const before = (await api('GET', '/techniques')).length;
+
+  // A bad range is refused before anything starts.
+  const bad = new FormData();
+  bad.append('file', new Blob([fs.readFileSync(video)]), 'range.mp4');
+  bad.append('rangeStart', 'abc');
+  await assert.rejects(api('POST', '/sources', bad), /시작 시간/);
+
+  const fd = new FormData();
+  fd.append('file', new Blob([fs.readFileSync(video)]), 'range.mp4');
+  fd.append('rangeStart', '0:02');
+  fd.append('rangeDuration', '6');
+  fd.append('rangeInterval', '2');
+  const src = await api('POST', '/sources', fd);
+  assert.deepEqual(src.range, { start: 2, duration: 6, interval: 2 });
+  assert.match(src.title, /0:02~0:08/);
+  await waitJob(src.jobId);
+  const done = await api('GET', `/sources/${src.id}`);
+  assert.equal(done.status, 'done');
+  assert.deepEqual(
+    done.scenes.map((s: any) => [s.start, s.end]),
+    [[2, 4], [4, 6], [6, 8]],
+  );
+  const job = await api('GET', `/jobs/${src.jobId}`);
+  assert.equal(job.progress.steps[1], '구간 나누기');
+
+  const all = await api('GET', '/techniques');
+  assert.equal(all.length, before + 4);
+  const mine = all.filter((t: any) => t.source?.sourceId === src.id);
+  const common = mine.find((t: any) => t.role === 'common');
+  assert.ok(common && common.id === done.commonTechniqueId);
+  assert.deepEqual([common.source.start, common.source.end], [2, 8]);
+  const slices = mine.filter((t: any) => t.role === 'segment').sort((a: any, b: any) => a.source.start - b.source.start);
+  assert.equal(slices.length, 3);
+  assert.deepEqual(slices.map((t: any) => t.source.start), [2, 4, 6]);
+  assert.ok(mine.every((t: any) => t.hasThumb && t.hasPreview));
+
+  // Editing the description marks it as the user's own (techniqueDoc then puts it first).
+  const edited = await api('PUT', `/techniques/${slices[0].id}`, { summary: '화면이 오른쪽에서 왼쪽으로, 빠르다가 느리게' });
+  assert.equal(edited.summaryEdited, true);
+
+  // 적용결과 미리보기
+  const started = await api('POST', `/techniques/${slices[0].id}/demo`, {});
+  assert.equal(started.demo.status, 'queued');
+  await waitJob(started.demo.jobId);
+  const after = await api('GET', `/techniques/${slices[0].id}`);
+  assert.equal(after.demo.status, 'ready');
+  assert.equal(after.demo.summary, '화면이 오른쪽에서 왼쪽으로, 빠르다가 느리게');
+  const demo = await fetch(`${base}/techniques/${slices[0].id}/demo.mp4`);
+  assert.equal(demo.status, 200);
+});

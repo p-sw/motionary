@@ -66,7 +66,23 @@ async function work(sid, cwd, text) {
   }
   if (fs.existsSync(path.join(cwd, 'scenes.json'))) {
     const scenes = JSON.parse(fs.readFileSync(path.join(cwd, 'scenes.json'), 'utf8'));
-    const out = {
+    // A time-range prompt asks for {common, segments: [{index, description, technique}]}.
+    const ranged = /"segments"/.test(text);
+    const mockTech = (name, i) => ({
+      name,
+      category: i % 2 ? 'transition' : 'typography',
+      summary: 'A test technique.',
+      tags: ['mock'],
+      opuscarStyle: null,
+      skill: `# ${name}\n\n## When to use it\nTests.\n`,
+    });
+    const out = ranged
+      ? {
+          summary: 'Mock range analysis',
+          common: mockTech('Mock common look', 0),
+          segments: scenes.map((s) => ({ index: s.index, description: `slice ${s.index}`, technique: mockTech(`Mock slice ${s.index + 1}`, s.index) })),
+        }
+      : {
       summary: 'Mock analysis',
       scenes: scenes.map((s) => ({
         index: s.index,
@@ -101,6 +117,10 @@ async function work(sid, cwd, text) {
     seq.transitions = seq.transitions.map(() => ({ type: 'crossfade', duration: 0.4 }));
     fs.writeFileSync(f, JSON.stringify(seq, null, 2));
     say(sid, 'Transitions set to crossfade.');
+  } else if (fs.existsSync(path.join(cwd, 'techniques', '01-effect.md'))) {
+    // "적용결과 미리보기" sample render.
+    makeVideo(path.join(cwd, 'out', 'clip.mp4'), 3, 'darkgreen');
+    say(sid, 'Sample rendered.');
   } else if (fs.existsSync(path.join(cwd, 'MOTIONARY.md'))) {
     const revision = /Revision round (\d+)/.exec(text);
     const secs = revision ? 3 + Number(revision[1]) : 3;

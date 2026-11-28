@@ -148,8 +148,36 @@ export interface Technique {
   source?: TechniqueSource | null;
   hasThumb: boolean;
   hasPreview: boolean;
+  /**
+   * Made by a time-range analysis: 'common' holds what the whole range shares
+   * (fonts, background, colour), 'segment' the effect of one fixed slice.
+   */
+  role?: 'common' | 'segment';
+  /** The user rewrote the summary; it outranks the skill text when they differ. */
+  summaryEdited?: boolean;
+  /** A short sample render of this technique ("적용결과 미리보기"). */
+  demo?: TechniqueDemo | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TechniqueDemo {
+  status: 'queued' | 'working' | 'ready' | 'error';
+  jobId?: string;
+  error?: string;
+  /** The summary the sample was made from, so the UI can tell when it is stale. */
+  summary?: string;
+  updatedAt: string;
+}
+
+/** Analyse only part of a video, cut into fixed slices instead of detected scenes. */
+export interface SourceRange {
+  /** Seconds into the original video. */
+  start: number;
+  /** Seconds. */
+  duration: number;
+  /** Slice length in seconds (e.g. 2). */
+  interval: number;
 }
 
 export interface SourceScene {
@@ -171,6 +199,10 @@ export interface VideoSource {
   scenes: SourceScene[];
   summary?: string;
   techniqueIds: string[];
+  /** Set when only a time range was analysed; scenes are then fixed slices of it. */
+  range?: SourceRange;
+  /** The range's shared-style technique (role 'common'). */
+  commonTechniqueId?: string;
   jobId?: string;
   createdAt: string;
 }
@@ -315,6 +347,7 @@ export type JobType =
   | 'clip.remix'
   | 'sequence.render'
   | 'sequence.revise'
+  | 'technique.demo'
   | 'opuscar.setup'
   | 'agent.test';
 

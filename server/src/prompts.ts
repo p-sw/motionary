@@ -69,6 +69,79 @@ Write names, summaries, tags and skill documents in ${o.language}. Keep the JSON
 Do not ask questions; nobody is there to answer. When you are done, reply with one line: how many techniques you wrote.`;
 }
 
+const TECHNIQUE_FIELDS = `{
+        "name": "short, specific name",
+        "category": "${TECHNIQUE_CATEGORIES.join(' | ')}",
+        "summary": "one or two sentences in plain words, e.g. 'the screen slides from right to left, fast then slow'",
+        "tags": ["3-6 short tags"],
+        "opuscarStyle": "closest lemo-opuscar style slug, or null",
+        "skill": "Markdown skill document (see below)"
+      }`;
+
+export const RANGE_SCHEMA = `{
+  "summary": "one paragraph: what happens in this part of the video and how it is edited",
+  "common": ${TECHNIQUE_FIELDS.replace(/\n {6}/g, '\n  ')},
+  "segments": [
+    {
+      "index": 0,
+      "description": "what is on screen in this slice",
+      "technique": ${TECHNIQUE_FIELDS}
+    }
+  ]
+}`;
+
+/** Analysis of a fixed time range cut into equal slices (not detected scenes). */
+export function rangeAnalysisPrompt(o: {
+  language: string;
+  title: string;
+  url?: string;
+  description?: string;
+  start: number;
+  end: number;
+  interval: number;
+  sliceCount: number;
+  lib: string | null;
+}) {
+  return `You are a film editor and motion designer. The user picked one part of a video, ${fmtTime(o.start, false)}–${fmtTime(o.end, false)}, and wants to know exactly which effect is applied in every ${o.interval}-second slice of it, so they can reuse each one. Turn what you see into reusable "skills" a coding agent can later follow to rebuild the effect in code.
+
+Working folder: the current directory.
+- \`scenes.json\`: the ${o.sliceCount} slices (index, start, end in seconds of the original video, the transcript spoken in it, and the file of a strip image). They are fixed ${o.interval}-second cuts, not detected scenes, so one slice can hold the end of one shot and the start of the next.
+- \`frames/scene_XX.jpg\`: for each slice, three frames side by side (at 15 %, 50 % and 85 % of the slice), so you can see how it moves. Open every one of them.
+- \`previews/scene_XX.mp4\`: each slice as a short silent video, if you can read video.
+${o.lib ? `- The lemo-opuscar film library is at \`${o.lib}\` (read \`${o.lib}/TECHNIQUE.md\` to see how films are built in code there, and \`${o.lib}/styles/README.md\` for the style slugs).` : ''}
+
+Video: "${o.title}"${o.url ? ` (${o.url})` : ''}.
+${o.description ? `Description from the uploader:\n${o.description.slice(0, 1200)}\n` : ''}
+What to do:
+1. First work out what the whole range has in common: fonts and type treatment, background, colour palette and grade, framing, recurring graphic elements, overall pacing. That is the \`common\` technique. Its skill describes that shared look so it can be set up once.
+2. Then go through the slices in order. For each slice write exactly one \`technique\`: the effect applied in that slice on top of the common look (transition and its direction, speed curve such as "fast then slow", camera move, text animation, compositing, colour change, sound hit). Be concrete: direction, duration in seconds, easing, what moves. Do not repeat the common look there. If a slice only continues the previous slice's effect, still write it, name it as the continuation, and describe how it ends.
+   Each time you finish a slice, append its index on a new line to \`progress.txt\` in the current directory (e.g. \`echo 3 >> progress.txt\`), so the user can see how far you are.
+3. Each \`skill\` is a self-contained Markdown document an agent can follow without seeing this video. Use this outline:
+
+${SKILL_TEMPLATE}
+
+4. Write the result to \`techniques.json\` in the current directory, exactly in this shape (valid JSON, no comments), with one entry in \`segments\` for every slice index from 0 to ${o.sliceCount - 1}:
+
+${RANGE_SCHEMA}
+
+Write names, summaries, descriptions, tags and skill documents in ${o.language}. Keep the JSON keys and category values in English.
+Do not ask questions; nobody is there to answer. When you are done, reply with one line: how many slices you described.`;
+}
+
+/** Brief for a short sample render that shows one technique applied ("적용결과 미리보기"). */
+export function demoPrompt(o: { lib: string; size: string; seconds: number; files: string[] }) {
+  return `Make a short sample video that shows a technique applied, so the user can check that the description matches what they want.
+
+The lemo-opuscar film library is at \`${o.lib}\` (call it \`$LIB\`). Read \`$LIB/TECHNIQUE.md\` and \`$LIB/core/README.md\` for how a film is built: a page with \`window.DUR\`, a deterministic \`window.render(t)\` and \`window.READY\`, rendered frame by frame. Run tools from \`$LIB\` with this folder's absolute path. If \`$LIB/node_modules\` is missing, run \`sh "$LIB/plugin/skills/lemo-opuscar/scripts/setup.sh" deps\` first.
+
+Techniques to apply (in this folder):
+${o.files.map((f) => `- \`${f}\``).join('\n')}
+The first file is the effect to show. Any other file is the shared look (fonts, background, colour) to set up around it. Where a file starts with "The user's description", that description wins over the rest of the file.
+
+Make it ${o.seconds} seconds long at ${o.size}, 24 fps, no voice, no music. Use simple placeholder content (shapes, sample words such as "Sample title") so the effect itself is what stands out, and show it at least once in full.
+Deliver \`index.html\` and \`build.sh\` (put \`LIB=${o.lib}\` at the top), run \`sh build.sh\`, and make sure \`out/clip.mp4\` exists and plays to the end (\`ffprobe\`). Do not ask questions. Finish with one short line saying what you made.`;
+}
+
 function techniqueFileName(t: Technique, i: number) {
   const slug = t.name
     .toLowerCase()
@@ -85,7 +158,8 @@ export function techniqueFiles(techs: Technique[]) {
 export function techniqueDoc(t: Technique, refImage?: string) {
   const ref = refImage ? `\nReference still from the source video: \`${refImage}\`.` : '';
   const src = t.source ? `\n\n---\nSource: ${t.source.title ?? ''} ${t.source.url ?? ''} (${fmtTime(t.source.start)}–${fmtTime(t.source.end)})${ref}` : ref;
-  return `${t.skill.trim()}${src}\n`;
+  const edited = t.summaryEdited && t.summary.trim() ? `The user's description of this technique (follow it where the document below says otherwise): ${t.summary.trim()}\n\n` : '';
+  return `${edited}${t.skill.trim()}${src}\n`;
 }
 
 const ASPECT: Record<string, string> = { '16:9': '1920x1080', '9:16': '1080x1920', '1:1': '1080x1080', '4:5': '1080x1350' };
