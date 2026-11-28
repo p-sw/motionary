@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, useResource } from '../api.ts';
 import { AgentSelect, ErrorNote, Field, JobLogModal, Markdown, Modal, StatusBadge, useAsync, useDefaultAgent } from '../components/common.tsx';
+import { JobProgressView } from '../components/JobProgress.tsx';
 import { fmtTime } from '../../../shared/timeline.ts';
 import { TECHNIQUE_CATEGORIES, type Technique, type VideoSource } from '../../../shared/types.ts';
 
@@ -162,7 +163,7 @@ function SourceCard({ s, onLog, onFilter, active }: { s: VideoSource; onLog: () 
   const { run, error } = useAsync();
   const working = !['done', 'error'].includes(s.status);
   return (
-    <div className={`card source ${active ? 'active' : ''}`}>
+    <div className={`card source ${active ? 'active' : ''} ${working ? 'in-progress' : ''}`}>
       <div className="row gap">
         <div className="grow">
           <div className="title">{s.title}</div>
@@ -175,13 +176,14 @@ function SourceCard({ s, onLog, onFilter, active }: { s: VideoSource; onLog: () 
           {s.status === 'error' && <div className="error-note small">{s.error}</div>}
         </div>
       </div>
+      {working && s.jobId && <JobProgressView jobId={s.jobId} onOpenLog={onLog} />}
       <div className="row gap small-gap">
         {s.techniqueIds.length > 0 && (
           <button className="btn small" onClick={onFilter}>
             {active ? '전체 보기' : '이 영상의 기법'}
           </button>
         )}
-        {s.jobId && (
+        {s.jobId && !working && (
           <button className="btn small ghost" onClick={onLog}>
             기록
           </button>

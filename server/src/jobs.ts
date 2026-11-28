@@ -3,13 +3,18 @@ import path from 'node:path';
 import { dirs, getSettings } from './config.ts';
 import { db, newId, now } from './store.ts';
 import { emit } from './events.ts';
-import type { Job, JobType, LogEntry, LogKind } from '../../shared/types.ts';
+import type { Job, JobProgress, JobType, LogEntry, LogKind } from '../../shared/types.ts';
 
 export interface JobContext {
   job: Job;
   signal: AbortSignal;
   log(kind: LogKind, text: string, key?: string): void;
   stage(text: string): void;
+  /**
+   * Updates job.progress. Moving to another step clears the per-step fields.
+   * Saves at once on a step change, otherwise at most a few times a second.
+   */
+  progress(p: Partial<JobProgress>): void;
   /** Throws if the job was cancelled. */
   check(): void;
 }
@@ -108,6 +113,13 @@ export function waitForJob(id: string): Promise<Job> {
   });
 }
 
+export function mergeProgress(prev: JobProgress | undefined, p: Partial<JobProgress>): JobProgress {
+  const steps = p.steps ?? prev?.steps ?? [];
+  const step = p.step ?? prev?.step ?? 0;
+  const base = prev && prev.step === step ? prev : { steps, step };
+  return { ...base, ...p, steps, step };
+}
+
 function pump() {
   const max = Math.max(1, getSettings().maxConcurrentJobs || 1);
   while (running.size < max && queue.length) {
@@ -123,6 +135,14 @@ async function execute(p: Pending) {
   job.startedAt = now();
   save(job);
   const out = fs.createWriteStream(logFile(job.id), { flags: 'a' });
+  let progressTimer: NodeJS.Timeout | null = null;
+  let lastProgressSave = 0;
+  const saveProgress = () => {
+    if (progressTimer) clearTimeout(progressTimer);
+    progressTimer = null;
+    lastProgressSave = Date.now();
+    save(job);
+  };
   const ctx: JobContext = {
     job,
     signal: ctrl.signal,
@@ -135,6 +155,14 @@ async function execute(p: Pending) {
       job.stage = text;
       save(job);
       ctx.log('stage', text);
+    },
+    progress(p) {
+      const prev = job.progress;
+      job.progress = mergeProgress(prev, p);
+      if (!prev || job.progress.step !== prev.step) return saveProgress();
+      const wait = 400 - (Date.now() - lastProgressSave);
+      if (wait <= 0) saveProgress();
+      else if (!progressTimer) progressTimer = setTimeout(saveProgress, wait);
     },
     check() {
       if (ctrl.signal.aborted) throw new CancelledError();
@@ -155,6 +183,7 @@ async function execute(p: Pending) {
       if (e?.stack) console.error(e.stack);
     }
   } finally {
+    if (progressTimer) clearTimeout(progressTimer);
     job.finishedAt = now();
     out.end();
     running.delete(job.id);

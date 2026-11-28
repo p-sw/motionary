@@ -249,6 +249,21 @@ export type JobType =
 
 export type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 
+/** Where a job is: which of its steps it is on, and how far into that step. */
+export interface JobProgress {
+  /** Step labels, in order. */
+  steps: string[];
+  /** Index into steps of the step running now. */
+  step: number;
+  /** Items done in this step, out of total (e.g. scenes). */
+  current?: number;
+  total?: number;
+  /** 0..100 within this step, when the step reports a percentage. */
+  percent?: number;
+  /** A short live line, e.g. download speed or the scene being looked at. */
+  detail?: string;
+}
+
 export interface Job {
   id: string;
   type: JobType;
@@ -256,6 +271,7 @@ export interface Job {
   refId?: string;
   status: JobStatus;
   stage?: string;
+  progress?: JobProgress;
   error?: string;
   createdAt: string;
   startedAt?: string;

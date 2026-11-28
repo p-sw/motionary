@@ -1243,3 +1243,108 @@ main {
     width: calc(100vw - 32px);
   }
 }
+
+/* live job progress (video analysis) */
+.source.in-progress {
+  grid-column: 1 / -1;
+}
+.jobprog {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel2);
+}
+.jobprog-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+.jobprog-steps li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+.jobprog-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  font-size: 11px;
+}
+.jobprog-steps li.st-done {
+  color: var(--text);
+}
+.jobprog-steps li.st-done .jobprog-mark {
+  background: var(--green);
+  border-color: var(--green);
+  color: #0b2016;
+}
+.jobprog-steps li.st-on {
+  color: var(--accent2);
+  font-weight: 600;
+}
+.jobprog-steps li.st-on .jobprog-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  animation: blink 1.2s infinite;
+}
+.jobprog-steps li.st-error .jobprog-mark,
+.jobprog-steps li.st-cancelled .jobprog-mark {
+  border-color: var(--red);
+  color: var(--red);
+}
+.jobprog-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+.jobprog-bar > div {
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  border-radius: 3px;
+  transition: width 0.4s ease;
+}
+.jobprog-bar.indeterminate > div {
+  position: absolute;
+  width: 30%;
+  animation: jobprog-slide 1.4s ease-in-out infinite;
+}
+@keyframes jobprog-slide {
+  0% {
+    left: -30%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+.jobprog-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+}
+.jobprog-activity > div {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jobprog-activity > div.latest {
+  color: var(--text);
+}

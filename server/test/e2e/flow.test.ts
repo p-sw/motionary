@@ -95,6 +95,11 @@ test('analyze → library → create → revise → merge → revise', async () 
   const done = await api('GET', `/sources/${src.id}`);
   assert.equal(done.status, 'done');
   assert.equal(done.scenes.length, 3);
+  const aj = await api('GET', `/jobs/${src.jobId}`);
+  assert.equal(aj.progress.steps.length, 5);
+  assert.equal(aj.progress.step, 4);
+  const log = await api('GET', `/jobs/${src.jobId}/log`);
+  assert.ok(!log.some((e: any) => /^\[download\]\s+[\d.]+%/.test(e.text) && !/100(\.0)?%/.test(e.text)));
   const techs = await api('GET', '/techniques');
   assert.equal(techs.length, 3);
   assert.ok(techs.every((t: any) => t.hasThumb && t.hasPreview));

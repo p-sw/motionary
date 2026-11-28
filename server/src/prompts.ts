@@ -55,6 +55,7 @@ ${o.description ? `Description from the uploader:\n${o.description.slice(0, 1200
 What to do:
 1. Look at every scene strip and read the transcript. Work out what each scene does visually: transitions in and out, typography and captions, camera moves, compositing, colour treatment, motion graphics, pacing and rhythm, how image and sound line up.
 2. For each scene, write 0–4 techniques that are distinctive and reusable. Skip generic things ("a person talks to camera") unless the framing or edit is itself the technique. If the same technique repeats in several scenes, describe it once, at the scene where it is clearest.
+   Go through the scenes in order. Each time you finish a scene, append its index on a new line to \`progress.txt\` in the current directory (e.g. \`echo 3 >> progress.txt\`), so the user can see how far you are.
 3. Each technique's \`skill\` is a self-contained Markdown document an agent can follow without seeing this video. Use this outline:
 
 ${SKILL_TEMPLATE}

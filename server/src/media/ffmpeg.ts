@@ -25,11 +25,29 @@ export async function probe(file: string): Promise<Probe> {
 }
 
 /** Times (seconds) where the picture changes enough to count as a cut. */
-export async function detectCuts(file: string, threshold: number, signal?: AbortSignal): Promise<number[]> {
+/** Reads the seconds processed from an ffmpeg `-progress` line (out_time_us / out_time_ms / out_time). */
+export function parseFfmpegProgressTime(line: string): number | null {
+  let m = line.match(/^out_time_(?:us|ms)=(\d+)/);
+  if (m) return Number(m[1]) / 1e6; // both keys are microseconds in practice
+  m = line.match(/^out_time=(\d+):(\d+):([\d.]+)/);
+  if (m) return +m[1] * 3600 + +m[2] * 60 + +m[3];
+  return null;
+}
+
+export async function detectCuts(file: string, threshold: number, signal?: AbortSignal, onTime?: (sec: number) => void): Promise<number[]> {
   const r = await run(
     ff(),
-    ['-hide_banner', '-nostats', '-i', file, '-an', '-sn', '-vf', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-f', 'null', '-'],
-    { signal },
+    ['-hide_banner', '-nostats', '-progress', 'pipe:1', '-i', file, '-an', '-sn', '-vf', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-f', 'null', '-'],
+    {
+      signal,
+      onLine: onTime
+        ? (l, stream) => {
+            if (stream !== 'stdout') return;
+            const t = parseFfmpegProgressTime(l);
+            if (t != null && Number.isFinite(t)) onTime(t);
+          }
+        : undefined,
+    },
   );
   if (r.code !== 0) throw new Error('장면 감지 실패: ' + r.stderr.split('\n').slice(-5).join('\n'));
   return parseShowinfoTimes(r.stderr);
