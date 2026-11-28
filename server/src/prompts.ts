@@ -1,0 +1,195 @@
+// Prompts and project instructions handed to the CLI agents.
+
+import { TECHNIQUE_CATEGORIES, type Clip, type Sequence, type Technique, type TimeNote, type LayoutEntry } from '../../shared/types.ts';
+import { fmtTime } from '../../shared/timeline.ts';
+
+export const TECHNIQUES_SCHEMA = `{
+  "summary": "one paragraph: what the video is and how it is edited overall",
+  "scenes": [
+    {
+      "index": 0,
+      "description": "what is on screen in this scene",
+      "techniques": [
+        {
+          "name": "short, specific name (e.g. 'Kinetic word-stack title')",
+          "category": "${TECHNIQUE_CATEGORIES.join(' | ')}",
+          "summary": "one or two sentences: what it does and why it works",
+          "tags": ["3-6 short tags"],
+          "opuscarStyle": "closest lemo-opuscar style slug, or null",
+          "skill": "Markdown skill document (see below)"
+        }
+      ]
+    }
+  ]
+}`;
+
+export const SKILL_TEMPLATE = `# <technique name>
+
+> One sentence: the effect on the viewer.
+
+## When to use it
+## What it looks like
+(composition, framing, colour, type, materials; concrete values: hex colours, sizes as % of frame, font kind)
+## Motion and timing
+(durations in seconds, easing, beat sync, order in which elements arrive)
+## Camera and transitions
+## Sound
+(what the audio does at this moment, if anything)
+## Build it in code
+(how to reproduce it as a deterministic render(t) web page drawn on canvas/WebGL, the way lemo-opuscar films are made:
+layers, the function of t for each element, parameters with defaults, pseudo-code)
+## Parameters
+(a short table of knobs: name, default, range)
+## Pitfalls`;
+
+export function analysisPrompt(o: { language: string; title: string; url?: string; description?: string; sceneCount: number; lib: string | null }) {
+  return `You are a film editor and motion designer. Analyse a video and turn the editing and motion-design techniques it uses into reusable "skills" that a coding agent can later follow to rebuild the technique in code.
+
+Working folder: the current directory.
+- \`scenes.json\`: the scenes found by cut detection (index, start, end in seconds, the transcript spoken in it, and the file of a strip image).
+- \`frames/scene_XX.jpg\`: for each scene, three frames side by side (at 15 %, 50 % and 85 % of the scene), so you can see how it moves. Open every one of them${'' /* images are also attached when the agent accepts them */}.
+${o.lib ? `- The lemo-opuscar film library is at \`${o.lib}\` (read \`${o.lib}/TECHNIQUE.md\` to see how films are built in code there, and \`${o.lib}/styles/README.md\` for the style slugs).` : ''}
+
+Video: "${o.title}"${o.url ? ` (${o.url})` : ''}, ${o.sceneCount} scenes.
+${o.description ? `Description from the uploader:\n${o.description.slice(0, 1200)}\n` : ''}
+What to do:
+1. Look at every scene strip and read the transcript. Work out what each scene does visually: transitions in and out, typography and captions, camera moves, compositing, colour treatment, motion graphics, pacing and rhythm, how image and sound line up.
+2. For each scene, write 0–4 techniques that are distinctive and reusable. Skip generic things ("a person talks to camera") unless the framing or edit is itself the technique. If the same technique repeats in several scenes, describe it once, at the scene where it is clearest.
+3. Each technique's \`skill\` is a self-contained Markdown document an agent can follow without seeing this video. Use this outline:
+
+${SKILL_TEMPLATE}
+
+4. Write the result to \`techniques.json\` in the current directory, exactly in this shape (valid JSON, no comments):
+
+${TECHNIQUES_SCHEMA}
+
+Write names, summaries, tags and skill documents in ${o.language}. Keep the JSON keys and category values in English.
+Do not ask questions; nobody is there to answer. When you are done, reply with one line: how many techniques you wrote.`;
+}
+
+function techniqueFileName(t: Technique, i: number) {
+  const slug = t.name
+    .toLowerCase()
+    .replace(/[^a-z0-9가-힣]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
+  return `techniques/${String(i + 1).padStart(2, '0')}-${slug || t.id}.md`;
+}
+
+export function techniqueFiles(techs: Technique[]) {
+  return techs.map((t, i) => ({ path: techniqueFileName(t, i), tech: t }));
+}
+
+export function techniqueDoc(t: Technique, refImage?: string) {
+  const ref = refImage ? `\nReference still from the source video: \`${refImage}\`.` : '';
+  const src = t.source ? `\n\n---\nSource: ${t.source.title ?? ''} ${t.source.url ?? ''} (${fmtTime(t.source.start)}–${fmtTime(t.source.end)})${ref}` : ref;
+  return `${t.skill.trim()}${src}\n`;
+}
+
+const ASPECT: Record<string, string> = { '16:9': '1920x1080', '9:16': '1080x1920', '1:1': '1080x1080', '4:5': '1080x1350' };
+export const sizeFor = (aspect: string) => ASPECT[aspect] ?? '1920x1080';
+
+export function clipBrief(c: Clip, techs: Technique[], styleOk: boolean) {
+  const s = c.settings;
+  const files = techniqueFiles(techs);
+  return `# Brief: ${c.title}
+
+## Script
+${c.script.trim() || '(no script: build the clip from the photos and techniques)'}
+
+## Photos (assets/)
+${c.photos.length ? c.photos.map((p) => `- \`assets/${p.file}\` (${p.name})`).join('\n') : '- none'}
+
+## Techniques to use (techniques/)
+${files.length ? files.map((f) => `- \`${f.path}\`: ${f.tech.name} (${f.tech.category}): ${f.tech.summary}`).join('\n') : '- none chosen: direct it yourself'}
+
+## Base style
+${c.baseStyle && styleOk ? `lemo-opuscar style \`${c.baseStyle}\`: follow \`$LIB/styles/${c.baseStyle}/STYLE.md\` for the look, and layer the techniques on top.` : 'none: the techniques set the look; keep it coherent.'}
+
+## Format
+- Size ${sizeFor(s.aspect)} at ${s.fps} fps
+- Length: ${s.targetDuration > 0 ? `about ${s.targetDuration} s` : 'what the script needs (usually 15–60 s)'}
+- Narration (TTS): ${s.voice ? 'yes' : 'no'} · Subtitles: ${s.subtitles ? 'yes, burned in' : 'no'} · Music: ${s.music ? 'yes, an original score' : 'no'}
+- Language: ${s.language}
+${s.direction.trim() ? `\n## Extra direction\n${s.direction.trim()}\n` : ''}`;
+}
+
+export function clipInstructions(c: Clip, lib: string) {
+  const size = sizeFor(c.settings.aspect);
+  return `# Motionary clip project
+
+You are making one video clip, entirely in code, for the Motionary app. Nobody will answer questions while you work: make every decision yourself and keep going until the clip is rendered.
+
+## The library
+The lemo-opuscar film library is at \`${lib}\` (call it \`$LIB\`). Before you start, read:
+- \`$LIB/DIRECTOR.md\` (how to direct: story, rhythm, camera, sound, self-checks)
+- \`$LIB/TECHNIQUE.md\` (how to build: a page with render(t), frame-by-frame capture, voice, music, mix)
+- \`$LIB/core/README.md\` (tool commands and flags)
+- the base style's \`$LIB/styles/<slug>/STYLE.md\`, if BRIEF.md names one
+
+Work as the library's "skill mode" describes: this folder is the project folder; run tools from \`$LIB\` with this folder's absolute path (\`cd "$LIB" && node core/render/still.mjs "<this folder>" 1.5 3\`); pages load library files by absolute URL (\`/core/lib.js\`, \`/node_modules/three/...\`); scripts use \`$LIB/...\`. If \`$LIB/node_modules\` or \`$LIB/.venv\` is missing, run \`sh "$LIB/plugin/skills/lemo-opuscar/scripts/setup.sh" deps\` first (add \`voice\` and/or \`music\` only when the clip needs them).
+Skip the library's brief questions and storyboard stop: BRIEF.md is the brief. Write a short TREATMENT.md, then build.
+
+## Inputs
+- \`BRIEF.md\`: script, photos, chosen techniques, format.
+- \`assets/\`: the user's photos. Use them as they are (cropped, framed, animated); don't redraw them.
+- \`techniques/*.md\`: technique skills taken from real videos. Apply every one of them where it fits the script, and say in timeline.json where each is used.
+
+## Deliverables (all in this folder)
+1. \`index.html\` with \`window.DUR\`, \`window.render(t)\` (deterministic), \`window.READY\`, and \`window.TEXTS\` if there is text: the library's page contract. Size ${size}.
+2. \`build.sh\`: renders everything end to end (put \`LIB=${lib}\` at the top). The final, muxed video goes to \`out/clip.mp4\`.
+3. \`timeline.json\`: \`{"duration": <s>, "segments": [{"start": 0, "end": 3.5, "label": "Hook: title slam", "techniques": ["<technique name>"]}]}\` covering the whole clip, so the editor can show the scenes.
+4. Run \`sh build.sh\` and check \`out/clip.mp4\` exists and plays to the end (\`ffprobe\`). Look at a few stills before you finish.
+
+## Revisions
+Later turns bring revision notes with times in seconds on the current clip (also written to \`revisions/rNN/NOTES.md\`, with a still at each time). Change only what the notes ask for, keep everything else identical, update timeline.json if the timing moves, then re-run \`sh build.sh\` so \`out/clip.mp4\` is the new version.
+
+Finish each turn with one short line saying what you made or changed.
+`;
+}
+
+export function clipStartPrompt() {
+  return `Read MOTIONARY.md and BRIEF.md in the current folder and follow them: make the clip and render it to out/clip.mp4, with timeline.json.`;
+}
+
+export function notesText(notes: TimeNote[]) {
+  return notes
+    .map((n, i) => `${i + 1}. [${fmtTime(n.start)}${n.end != null && n.end > n.start ? `–${fmtTime(n.end)}` : ''}] (${n.start.toFixed(2)}s${n.end != null && n.end > n.start ? `–${n.end.toFixed(2)}s` : ''}) ${n.text.trim()}`)
+    .join('\n');
+}
+
+export function clipRevisionPrompt(round: number, notes: TimeNote[], dir: string) {
+  return `If you don't already know this project, read MOTIONARY.md and BRIEF.md in the current folder first: it is an existing clip project (index.html, build.sh, timeline.json, TREATMENT.md, REVISIONS.md).
+
+Revision round ${round}. The user watched the current out/clip.mp4 and wants these changes (times are seconds on the current clip):
+
+${notesText(notes)}
+
+Stills at each time are in \`${dir}\`. Make exactly these changes, keep the rest the same, update timeline.json, and re-run build.sh so out/clip.mp4 is the new version.`;
+}
+
+export function sequenceInstructions(seq: Sequence, layout: LayoutEntry[], clipTitles: Record<string, string>) {
+  return `# Motionary sequence
+
+This folder holds the edit of one long video made by joining clips. You can change the edit itself by rewriting \`sequence.json\`; Motionary re-renders the video from it with ffmpeg when you finish.
+
+\`sequence.json\` fields:
+- \`items\`: the clips in order. Each: \`id\` (keep it), \`clipId\` (keep it), \`version\` (null = latest), \`trimStart\` (s), \`trimEnd\` (s from the clip start, or null for its end). You may reorder, trim, duplicate (give a new unique id) or remove items.
+- \`transitions\`: one per gap between items (length = items − 1). Each: \`{"type": "cut" | "fade" | "crossfade", "duration": seconds}\`. "fade" dips through black; "crossfade" overlaps the two clips.
+
+Current layout of the merged video:
+${layout.map((e, i) => `${i + 1}. ${fmtTime(e.start)}–${fmtTime(e.end)} ${clipTitles[e.clipId] ?? e.clipId} (clip ${e.trimStart.toFixed(2)}–${e.trimEnd.toFixed(2)} s, item ${e.itemId})`).join('\n')}
+
+Clip lengths are in \`clips.json\`. Stills of the moments the user pointed at are in \`revisions/\`.
+Edit only sequence.json. Don't render anything yourself.`;
+}
+
+export function sequenceRevisionPrompt(round: number, notes: TimeNote[], dir: string) {
+  return `Read SEQUENCE.md, sequence.json and clips.json in the current folder.
+
+Revision round ${round} of the merged video. The user wants these changes to the edit (times are seconds on the merged video):
+
+${notesText(notes)}
+
+Stills are in \`${dir}\`. Change sequence.json to do exactly this, keep everything else, and reply with one line on what you changed.`;
+}
