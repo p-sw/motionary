@@ -22,6 +22,7 @@ function fakeCtx(logs: string[]): JobContext {
     signal: new AbortController().signal,
     log: (_k, t) => logs.push(t),
     stage() {},
+    progress() {},
     check() {},
   };
 }

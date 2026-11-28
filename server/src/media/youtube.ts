@@ -19,8 +19,34 @@ export interface Downloaded {
   description: string;
 }
 
+export interface DownloadProgress {
+  percent: number;
+  /** e.g. "12.34MiB" */
+  size?: string;
+  /** e.g. "2.01MiB/s" */
+  speed?: string;
+  /** e.g. "00:05" */
+  eta?: string;
+}
+
+/** Reads a yt-dlp `[download]  45.3% of ~ 12.34MiB at 2.01MiB/s ETA 00:05` line. */
+export function parseYtDlpProgress(line: string): DownloadProgress | null {
+  const m = line.match(/^\[download\]\s+([\d.]+)%(?:\s+of\s+~?\s*(\S+))?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?/);
+  if (!m) return null;
+  const percent = Number(m[1]);
+  if (!Number.isFinite(percent)) return null;
+  const known = (v?: string) => (v && !/unknown/i.test(v) ? v : undefined);
+  return { percent, size: known(m[2]), speed: known(m[3]), eta: known(m[4]) };
+}
+
 /** Downloads the video (≤720p), its info and its subtitles with yt-dlp. */
-export async function downloadYoutube(url: string, dir: string, onLine: (l: string) => void, signal?: AbortSignal): Promise<Downloaded> {
+export async function downloadYoutube(
+  url: string,
+  dir: string,
+  onLine: (l: string) => void,
+  signal?: AbortSignal,
+  onProgress?: (p: DownloadProgress & { part: number }) => void,
+): Promise<Downloaded> {
   fs.mkdirSync(dir, { recursive: true });
   const ffmpegDir = path.dirname(getSettings().ffmpegPath);
   const args = [
@@ -43,7 +69,16 @@ export async function downloadYoutube(url: string, dir: string, onLine: (l: stri
   ];
   if (ffmpegDir && ffmpegDir !== '.') args.push('--ffmpeg-location', ffmpegDir);
   args.push(url);
-  await runOk(getSettings().ytDlpPath || 'yt-dlp', args, { cwd: dir, signal, onLine });
+  // yt-dlp fetches video and audio one after the other; each "Destination:" starts a new part.
+  let part = 0;
+  const handle = (l: string) => {
+    if (/^\[download\] Destination:/.test(l)) part++;
+    const p = parseYtDlpProgress(l);
+    if (!p) return onLine(l);
+    onProgress?.({ ...p, part: Math.max(1, part) });
+    if (p.percent >= 100) onLine(l); // keep the log readable: only the finished line of each part
+  };
+  await runOk(getSettings().ytDlpPath || 'yt-dlp', args, { cwd: dir, signal, onLine: handle });
   const files = fs.readdirSync(dir);
   const video = files.find((f) => /^source\.(mp4|mkv|webm|mov)$/.test(f));
   if (!video) throw new Error('영상을 내려받지 못했습니다');

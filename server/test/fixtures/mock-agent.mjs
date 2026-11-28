@@ -68,6 +68,16 @@ async function work(sid, cwd, text) {
         ],
       })),
     };
+    // MOCK_AGENT_DELAY_MS slows each scene down, to watch the progress UI in a demo.
+    const delay = Number(process.env.MOCK_AGENT_DELAY_MS || 0);
+    for (const s of scenes) {
+      const strip = `frames/scene_${String(s.index).padStart(2, '0')}.jpg`;
+      update(sid, { sessionUpdate: 'tool_call', toolCallId: `read${s.index}`, title: `Read ${strip}`, kind: 'read', status: 'in_progress' });
+      if (delay) await new Promise((r) => setTimeout(r, delay));
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: `read${s.index}`, status: 'completed' });
+      fs.appendFileSync(path.join(cwd, 'progress.txt'), `${s.index}\n`);
+      if (delay) await new Promise((r) => setTimeout(r, delay));
+    }
     fs.writeFileSync(path.join(cwd, 'techniques.json'), JSON.stringify(out, null, 2));
     say(sid, `${scenes.length} techniques written.`);
   } else if (fs.existsSync(path.join(cwd, 'SEQUENCE.md'))) {
