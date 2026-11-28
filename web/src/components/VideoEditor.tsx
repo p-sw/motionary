@@ -4,7 +4,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { fmtTime, parseTime } from '../../../shared/timeline.ts';
 import { newNoteId } from '../api.ts';
-import type { TimeNote } from '../../../shared/types.ts';
+import { Modal } from './common.tsx';
+import TechniquePicker from './TechniquePicker.tsx';
+import { useResource } from '../api.ts';
+import type { Technique, TimeNote } from '../../../shared/types.ts';
 
 export interface EditorSegment {
   start: number;
@@ -34,6 +37,8 @@ interface Props {
   toolbarExtra?: ReactNode;
   /** Reports the playhead, e.g. to drive a live preview. */
   onTime?: (t: number) => void;
+  /** Notes get a "추출변경" button: pick Library techniques to rebuild that part with. */
+  techniqueChange?: boolean;
 }
 
 const COLORS = ['#ff5c39', '#3d9cff', '#2ec27e', '#c061cb', '#f5c211', '#26a3a3', '#e66100', '#8f8fff'];
@@ -49,6 +54,21 @@ export default function VideoEditor(p: Props) {
   const [markOut, setMarkOut] = useState<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // Seconds the < and > buttons (and keys) jump; remembered in this browser.
+  const [step, setStepState] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem('motionary.step'));
+      return v > 0 ? v : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const setStep = (v: number) => {
+    setStepState(v);
+    try {
+      localStorage.setItem('motionary.step', String(v));
+    } catch {}
+  };
   const fps = p.fps || 24;
   const D = Math.max(0.01, dur || p.duration || 0.01);
 
@@ -90,8 +110,27 @@ export default function VideoEditor(p: Props) {
     else v.pause();
   }, []);
 
+  // A timeline part is selected when the in/out marks are exactly its range.
+  const selSeg = useMemo(() => {
+    if (markIn == null || markOut == null) return -1;
+    return p.segments.findIndex((s) => Math.abs(s.start - markIn) < 1e-6 && Math.abs(s.end - markOut) < 1e-6);
+  }, [p.segments, markIn, markOut]);
+  const selectSeg = (i: number) => {
+    const s = p.segments[i];
+    video.current?.pause();
+    if (i === selSeg) {
+      setMarkIn(null);
+      setMarkOut(null);
+      return;
+    }
+    setMarkIn(s.start);
+    setMarkOut(s.end);
+    seek(s.start);
+  };
+
   const addNote = useCallback(() => {
     if (!p.onNotesChange || p.readOnly) return;
+    const label = selSeg >= 0 ? p.segments[selSeg].label : undefined;
     let start = t;
     let end: number | null = null;
     if (markIn != null && markOut != null && markOut > markIn) {
@@ -101,21 +140,35 @@ export default function VideoEditor(p: Props) {
       start = markIn;
       end = t;
     }
-    const n: TimeNote = { id: newNoteId(), start: Math.round(start * 100) / 100, end: end == null ? null : Math.round(end * 100) / 100, text: '', scope: 'clip' };
+    const n: TimeNote = { id: newNoteId(), start: Math.round(start * 100) / 100, end: end == null ? null : Math.round(end * 100) / 100, text: '', scope: 'clip', ...(label ? { label } : {}) };
     video.current?.pause();
     p.onNotesChange([...p.notes, n].sort((a, b) => a.start - b.start));
     setEditingId(n.id);
     setMarkIn(null);
     setMarkOut(null);
-  }, [p, t, markIn, markOut]);
+  }, [p, t, markIn, markOut, selSeg]);
 
-  // Keyboard: space, ←/→ (frame; shift = 1 s), I / O marks, N note, J/K/L.
+  const jump = useCallback(
+    (dir: 1 | -1) => {
+      video.current?.pause();
+      seek(t + dir * step);
+    },
+    [seek, t, step],
+  );
+
+  // Keyboard: space, < / > (step), ←/→ (frame; shift = 1 s), I / O marks, N note, J/K/L.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const step = e.shiftKey ? 1 : 1 / fps;
-      if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
+      if (e.key === '>' || e.key === '.') {
+        e.preventDefault();
+        jump(1);
+      } else if (e.key === '<' || e.key === ',') {
+        e.preventDefault();
+        jump(-1);
+      } else if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
         e.preventDefault();
         toggle();
       } else if (e.key === 'ArrowLeft' || e.key === 'j' || e.key === 'J') {
@@ -136,7 +189,7 @@ export default function VideoEditor(p: Props) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [t, fps, seek, toggle, addNote, D]);
+  }, [t, fps, seek, toggle, addNote, D, jump]);
 
   // Scrub on the timeline.
   const scrubFrom = (clientX: number) => {
@@ -172,7 +225,7 @@ export default function VideoEditor(p: Props) {
   const removeNote = (id: string) => p.onNotesChange?.(p.notes.filter((n) => n.id !== id));
   const current = p.segments.filter((s) => t >= s.start && t < s.end);
   const lanes = Math.max(1, ...p.segments.map((s) => (s.lane ?? 0) + 1));
-  const ready = p.notes.filter((n) => n.text.trim());
+  const ready = p.notes.filter((n) => n.text.trim() || n.techniqueIds?.length);
 
   return (
     <div className="editor">
@@ -200,11 +253,32 @@ export default function VideoEditor(p: Props) {
       </div>
 
       <div className="transport">
-        <button className="btn icon" onClick={() => seek(t - 1 / fps)} title="이전 프레임 (←)">
-          ◀︎❙
-        </button>
         <button className="btn icon primary" onClick={toggle} title="재생/정지 (Space)">
           {playing ? '❚❚' : '▶'}
+        </button>
+        <button className="btn small" onClick={() => jump(-1)} title={`${step}초 뒤로 (<)`}>
+          ‹ 뒤로
+        </button>
+        <button className="btn small" onClick={() => jump(1)} title={`${step}초 앞으로 (>)`}>
+          앞으로 ›
+        </button>
+        <label className="small muted row gap" title="뒤로/앞으로 한 번에 움직이는 시간">
+          간격
+          <input
+            className="step-input"
+            type="number"
+            min={0.04}
+            step={0.5}
+            value={step}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (v > 0) setStep(Math.min(600, v));
+            }}
+          />
+          초
+        </label>
+        <button className="btn icon" onClick={() => seek(t - 1 / fps)} title="이전 프레임 (←)">
+          ◀︎❙
         </button>
         <button className="btn icon" onClick={() => seek(t + 1 / fps)} title="다음 프레임 (→)">
           ❙▶︎
@@ -227,8 +301,13 @@ export default function VideoEditor(p: Props) {
           끝 {markOut != null ? fmtTime(markOut) : 'O'}
         </button>
         {!p.readOnly && p.onNotesChange && (
-          <button className="btn small accent" onClick={addNote} title="지금 위치(또는 표시한 구간)에 수정 노트 추가 (N)">
-            + 수정 노트
+          <button className="btn small accent" onClick={addNote} title="지금 위치(또는 선택한 구간)에 수정사항 추가 (N)">
+            {selSeg >= 0 ? `+ 이 구간 수정 (${p.segments[selSeg].label.slice(0, 16)}${p.segments[selSeg].label.length > 16 ? '…' : ''})` : '+ 수정 추가'}
+          </button>
+        )}
+        {p.onSubmit && !p.readOnly && (
+          <button className="btn small primary" disabled={!ready.length || p.busy} onClick={() => p.onSubmit!(ready)} title="적어 둔 수정사항을 AI에게 보내요">
+            {p.submitLabel ?? '수정사항 적용'} {ready.length > 0 && `(${ready.length})`}
           </button>
         )}
         <span className="grow" />
@@ -252,9 +331,13 @@ export default function VideoEditor(p: Props) {
             {p.segments.map((s, i) => (
               <div
                 key={i}
-                className="seg"
+                className={`seg ${i === selSeg ? 'sel' : ''}`}
                 style={{ left: pct(s.start), width: `calc(${pct(s.end - s.start + 0)} - 2px)`, top: (s.lane ?? 0) * 30, background: COLORS[i % COLORS.length] }}
-                title={`${s.label}${s.sub ? ` · ${s.sub}` : ''} (${fmtTime(s.start)}–${fmtTime(s.end)})`}
+                title={`${s.label}${s.sub ? ` · ${s.sub}` : ''} (${fmtTime(s.start)}–${fmtTime(s.end)})\n클릭: 이 구간 선택`}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  selectSeg(i);
+                }}
               >
                 <span>{s.label}</span>
               </div>
@@ -283,21 +366,15 @@ export default function VideoEditor(p: Props) {
           <div className="playhead" style={{ left: pct(t) }} />
         </div>
       </div>
-      <div className="hint muted small">Space 재생 · ←/→ 프레임 이동 (Shift: 1초) · I/O 구간 표시 · N 수정 노트</div>
+      <div className="hint muted small">Space 재생 · &lt; / &gt; 간격만큼 이동 · ←/→ 프레임 이동 (Shift: 1초) · 장면 블록 클릭: 구간 선택 · I/O 구간 표시 · N 수정 추가</div>
 
       {p.onNotesChange && (
         <div className="notes">
           <div className="notes-head">
-            <h4>수정 노트 {p.notes.length > 0 && <span className="muted">({p.notes.length})</span>}</h4>
-            <span className="grow" />
-            {p.onSubmit && !p.readOnly && (
-              <button className="btn primary" disabled={!ready.length || p.busy} onClick={() => p.onSubmit!(ready)}>
-                {p.submitLabel ?? '수정 요청'} {ready.length > 0 && `(${ready.length})`}
-              </button>
-            )}
+            <h4>수정사항 {p.notes.length > 0 && <span className="muted">({p.notes.length})</span>}</h4>
           </div>
           {p.readOnly && <div className="muted small">이전 버전을 보고 있습니다. 수정 노트는 최신 버전에서 남길 수 있어요.</div>}
-          {!p.notes.length && !p.readOnly && <div className="muted small pad">영상을 보다가 고칠 곳에서 <b>N</b>을 누르거나 "+ 수정 노트"를 눌러 시간과 수정 내용을 남기세요.</div>}
+          {!p.notes.length && !p.readOnly && <div className="muted small pad">영상을 보다가 고칠 곳에서 <b>N</b>을 누르거나 "+ 수정 추가"를 눌러 시간과 수정 내용을 남기고, 다 적었으면 "수정사항 적용"을 누르세요.</div>}
           {p.notes.map((n, i) => (
             <NoteRow
               key={n.id}
@@ -307,6 +384,8 @@ export default function VideoEditor(p: Props) {
               readOnly={p.readOnly}
               allowScope={p.allowScope}
               target={p.describeTarget?.(n) ?? null}
+              techniqueChange={p.techniqueChange}
+              current={n.label ? p.segments.find((s) => s.label === n.label)?.sub : undefined}
               onSeek={() => seek(n.start)}
               onChange={(patch) => updateNote(n.id, patch)}
               onRemove={() => removeNote(n.id)}
@@ -346,12 +425,18 @@ function NoteRow(p: {
   readOnly?: boolean;
   allowScope?: boolean;
   target: string | null;
+  techniqueChange?: boolean;
+  /** What the note's part uses now (from timeline.json). */
+  current?: string;
   onSeek: () => void;
   onChange: (patch: Partial<TimeNote>) => void;
   onRemove: () => void;
   onFocus: () => void;
 }) {
   const ta = useRef<HTMLTextAreaElement>(null);
+  const [picking, setPicking] = useState(false);
+  const { data: techs } = useResource<Technique[]>(p.techniqueChange ? '/techniques' : null, ['techniques']);
+  const picked = p.n.techniqueIds ?? [];
   useEffect(() => {
     if (p.focus && ta.current && !p.n.text) ta.current.focus();
   }, [p.focus, p.n.text]);
@@ -375,6 +460,12 @@ function NoteRow(p: {
           onChange={(e) => p.onChange({ text: e.target.value })}
         />
         <div className="note-foot small">
+          {p.n.label && <span className="muted">구간: {p.n.label}</span>}
+          {picked.length > 0 && (
+            <span className="note-techs">
+              추출 → {picked.map((id) => techs?.find((t) => t.id === id)?.name ?? '…').join(', ')}
+            </span>
+          )}
           {p.allowScope && (
             <label>
               <input type="checkbox" checked={p.n.scope === 'sequence'} disabled={p.readOnly} onChange={(e) => p.onChange({ scope: e.target.checked ? 'sequence' : 'clip' })} /> 편집(순서·자르기·전환) 수정
@@ -383,10 +474,24 @@ function NoteRow(p: {
           {p.target && <span className="muted">→ {p.target}</span>}
         </div>
       </div>
-      {!p.readOnly && (
-        <button className="btn ghost small" onClick={p.onRemove} title="노트 삭제">
-          ✕
+      {p.techniqueChange && !p.readOnly && (
+        <button className={`btn small ${picked.length ? 'on' : ''}`} onClick={() => setPicking(true)} title="이 구간에 쓸 추출(기법)을 라이브러리에서 바꿔요">
+          추출변경{picked.length ? ` (${picked.length})` : ''}
         </button>
+      )}
+      {!p.readOnly && (
+        <button className="btn ghost small danger" onClick={p.onRemove} title="이 수정사항 삭제">
+          삭제
+        </button>
+      )}
+      {picking && (
+        <Modal title={`추출변경${p.n.label ? `: ${p.n.label}` : ''}`} onClose={() => setPicking(false)}>
+          <p className="muted small">
+            {p.current ? <>지금 이 구간에 쓰인 것: <b>{p.current}</b>. </> : null}
+            고른 추출로 이 구간만 다시 만들도록 AI에게 전달해요. 시간과 나머지 부분은 그대로 둬요.
+          </p>
+          <TechniquePicker value={picked} onChange={(ids) => p.onChange({ techniqueIds: ids.length ? ids : undefined })} />
+        </Modal>
       )}
     </div>
   );

@@ -183,6 +183,10 @@ export interface TimeNote {
   text: string;
   /** For sequence notes: fix the merge itself (order, trims, transitions) rather than a clip. */
   scope?: 'clip' | 'sequence';
+  /** The timeline part the note was made on (its label), when one was selected. */
+  label?: string;
+  /** "추출변경": Library techniques to rebuild this part with instead of what it uses now. */
+  techniqueIds?: string[];
 }
 
 export interface TimelineSegment {
@@ -222,14 +226,31 @@ export interface ClipPhoto {
   name: string;
 }
 
+/**
+ * One row of the Create page: a part of the clip with its own photos, script and
+ * techniques. The rows play in order; each starts a new scene in the narration.
+ */
+export interface ClipSegment {
+  id: string;
+  /** Files from clip.photos shown in this part. */
+  photos: string[];
+  script: string;
+  /** Library techniques (extractions) used in this part, in order. */
+  techniqueIds: string[];
+}
+
 export type WorkStatus = 'draft' | 'queued' | 'working' | 'ready' | 'error';
 
 export interface Clip {
   id: string;
   title: string;
+  /** The whole narration script. With segments, it is built from them ([장면 N] per row). */
   script: string;
   photos: ClipPhoto[];
+  /** All techniques used. With segments, the union of theirs in row order. */
   techniqueIds: string[];
+  /** The rows of the Create page. Missing on clips made before rows existed. */
+  segments?: ClipSegment[];
   baseStyle?: string | null;
   settings: ClipSettings;
   narration?: Narration | null;

@@ -3,6 +3,7 @@
 import { TECHNIQUE_CATEGORIES, type Clip, type Sequence, type Technique, type TimeNote, type LayoutEntry } from '../../shared/types.ts';
 import { fmtTime } from '../../shared/timeline.ts';
 import { cueTime, sfxLabel } from '../../shared/narration.ts';
+import { segmentTimes } from '../../shared/segments.ts';
 
 export const TECHNIQUES_SCHEMA = `{
   "summary": "one paragraph: what the video is and how it is edited overall",
@@ -96,12 +97,12 @@ export function clipBrief(c: Clip, techs: Technique[], styleOk: boolean) {
   const files = techniqueFiles(techs);
   return `# Brief: ${c.title}
 
-## Script
+${c.segments?.length ? segmentsSection(c, files) : `## Script
 ${c.script.trim() || '(no script: build the clip from the photos and techniques)'}
 
 ## Photos (assets/)
 ${c.photos.length ? c.photos.map((p) => `- \`assets/${p.file}\` (${p.name})`).join('\n') : '- none'}
-
+`}
 ## Techniques to use (techniques/)
 ${files.length ? files.map((f) => `- \`${f.path}\`: ${f.tech.name} (${f.tech.category}): ${f.tech.summary}`).join('\n') : '- none chosen: direct it yourself'}
 
@@ -114,6 +115,30 @@ ${c.baseStyle && styleOk ? `lemo-opuscar style \`${c.baseStyle}\`: follow \`$LIB
 - Subtitles: ${s.subtitles ? 'yes, burned in' : 'no'} · Music: ${s.music ? 'yes, an original score, kept low under the voice (around -20 dB)' : 'no'}
 - Language: ${s.language}
 ${narrationSection(c)}${s.direction.trim() ? `\n## Extra direction\n${s.direction.trim()}\n` : ''}`;
+}
+
+/**
+ * The clip as the user laid it out on the Create page: numbered parts, each with its
+ * own photos, script and techniques, played in order.
+ */
+function segmentsSection(c: Clip, files: { path: string; tech: Technique }[]) {
+  const segs = c.segments ?? [];
+  const times = c.narration ? segmentTimes(segs, c.narration.lines) : segs.map(() => null);
+  const name = (f: string) => c.photos.find((p) => p.file === f)?.name ?? f;
+  const parts = segs.map((g, i) => {
+    const t = times[i];
+    const techs = g.techniqueIds.map((id) => files.find((f) => f.tech.id === id)).filter((f) => !!f);
+    return `### Part ${i + 1}${t ? ` (${t.start.toFixed(2)}–${t.end.toFixed(2)} s)` : ''}
+- Script: ${g.script.trim() ? `\n\n${g.script.trim().replace(/^/gm, '  > ')}\n` : (c.narration ? '(no narration: a short visual beat squeezed in at the cut to or from its neighbours; the narration fixes the clip length)' : '(no narration: a short visual beat, about 1.5–3 s)')}
+- Photos: ${g.photos.length ? g.photos.map((f) => `\`assets/${f}\` (${name(f)})`).join(', ') : 'none: make the picture from type and graphics'}
+- Techniques: ${techs.length ? techs.map((f) => `\`${f.path}\` (${f.tech.name})`).join(', ') : 'none chosen: pick a look that fits the rest'}`;
+  });
+  const loose = c.photos.filter((p) => !segs.some((g) => g.photos.includes(p.file)));
+  return `## Parts
+The user laid the clip out in ${segs.length} part${segs.length === 1 ? '' : 's'}, played in this order. Each part is one scene: show its photos while its script is spoken, and build it with its techniques. In the narration, each part with script starts at a "[장면 N]" scene line.
+
+${parts.join('\n\n')}
+${loose.length ? `\nOther photos (not placed in a part; use them where they help): ${loose.map((p) => `\`assets/${p.file}\``).join(', ')}\n` : ''}`;
 }
 
 function narrationSection(c: Clip) {
@@ -175,18 +200,29 @@ export function clipStartPrompt() {
   return `Read MOTIONARY.md and BRIEF.md in the current folder and follow them: make the clip and render it to out/clip.mp4, with timeline.json.`;
 }
 
-export function notesText(notes: TimeNote[]) {
+/** Technique files written for a revision's "추출변경" notes, by note id. */
+export type NoteTechniques = Record<string, { path: string; name: string }[]>;
+
+export function notesText(notes: TimeNote[], techs: NoteTechniques = {}) {
   return notes
-    .map((n, i) => `${i + 1}. [${fmtTime(n.start)}${n.end != null && n.end > n.start ? `–${fmtTime(n.end)}` : ''}] (${n.start.toFixed(2)}s${n.end != null && n.end > n.start ? `–${n.end.toFixed(2)}s` : ''}) ${n.text.trim()}`)
+    .map((n, i) => {
+      const range = n.end != null && n.end > n.start;
+      const head = `${i + 1}. [${fmtTime(n.start)}${range ? `–${fmtTime(n.end!)}` : ''}] (${n.start.toFixed(2)}s${range ? `–${n.end!.toFixed(2)}s` : ''})${n.label ? ` part "${n.label}":` : ''}`;
+      const t = techs[n.id] ?? [];
+      const change = t.length
+        ? `\n   Change the technique of this part: rebuild it with ${t.map((x) => `\`${x.path}\` (${x.name})`).join(', ')} instead of what it uses now. Read the file${t.length > 1 ? 's' : ''} first. Keep the part's timing and the rest of the clip as they are.`
+        : '';
+      return `${head} ${n.text.trim() || (t.length ? '(no other changes)' : '')}${change}`;
+    })
     .join('\n');
 }
 
-export function clipRevisionPrompt(round: number, notes: TimeNote[], dir: string) {
+export function clipRevisionPrompt(round: number, notes: TimeNote[], dir: string, techs: NoteTechniques = {}) {
   return `If you don't already know this project, read MOTIONARY.md and BRIEF.md in the current folder first: it is an existing clip project (index.html, build.sh, timeline.json, TREATMENT.md, REVISIONS.md).
 
 Revision round ${round}. The user watched the current out/clip.mp4 and wants these changes (times are seconds on the current clip):
 
-${notesText(notes)}
+${notesText(notes, techs)}
 
 Stills at each time are in \`${dir}\`. Make exactly these changes, keep the rest the same, update timeline.json, and re-run build.sh so out/clip.mp4 is the new version.`;
 }
