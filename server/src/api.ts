@@ -6,7 +6,7 @@ import { dirs, getSettings, saveSettings } from './config.ts';
 import { db, newId, now } from './store.ts';
 import { sseStream } from './events.ts';
 import { cancelJob, enqueue, isActive, readLog } from './jobs.ts';
-import { testAgent } from './acp/agents.ts';
+import { getModelLists, testAgent } from './acp/agents.ts';
 import { frameAt, toolVersion } from './media/ffmpeg.ts';
 import { isYoutubeUrl } from './media/youtube.ts';
 import { listStyles, opuscarStatus, setupOpuscar } from './opuscar.ts';
@@ -62,6 +62,7 @@ export function apiRouter() {
             args: Array.isArray(a.args) ? a.args.map(String) : [],
             env: a.env && typeof a.env === 'object' ? a.env : undefined,
             preferredModes: Array.isArray(a.preferredModes) ? a.preferredModes.map(String) : [],
+            model: typeof a.model === 'string' && a.model.trim() ? a.model.trim() : undefined,
             enabled: a.enabled !== false,
           }));
       s.json(saveSettings(patch));
@@ -87,6 +88,7 @@ export function apiRouter() {
     }),
   );
 
+  r.get('/agents/models', (_q, s) => s.json(getModelLists()));
   r.post(
     '/agents/:id/test',
     wrap((q, s) => {

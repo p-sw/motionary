@@ -36,10 +36,53 @@ export interface SessionMode {
   description?: string | null;
 }
 
+export interface SelectValue {
+  value: string;
+  name?: string;
+  description?: string | null;
+}
+
+/** A session config option (ACP `configOptions`). Only `select` options matter here. */
+export interface ConfigOption {
+  id: string;
+  name?: string;
+  category?: string | null;
+  type?: string;
+  currentValue?: unknown;
+  /** Flat values, or groups of values. */
+  options?: (SelectValue | { group: string; name?: string; options: SelectValue[] })[];
+}
+
 export interface NewSessionResult {
   sessionId: string;
   modes?: { currentModeId: string; availableModes: SessionMode[] } | null;
+  configOptions?: ConfigOption[] | null;
+  /** Older, unstable model API (`session/set_model`). */
+  models?: { currentModelId?: string; availableModels: { modelId: string; name?: string; description?: string | null }[] } | null;
 }
+
+export interface ModelChoice {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+/** The models a session offers, and how to switch between them. */
+export interface SessionModels {
+  models: ModelChoice[];
+  current?: string;
+  /** `config`: session/set_config_option on `configId`. `legacy`: session/set_model. */
+  via: 'config' | 'legacy';
+  configId?: string;
+}
+
+/** What happened to the requested model when a session started. */
+export type ModelOutcome =
+  | { status: 'default' }
+  | { status: 'set'; model: string }
+  | { status: 'already'; model: string }
+  | { status: 'unsupported'; model: string }
+  | { status: 'failed'; model: string; error: string };
 
 export interface PromptResult {
   stopReason: 'end_turn' | 'max_tokens' | 'max_turn_requests' | 'refusal' | 'cancelled' | string;
@@ -137,7 +180,12 @@ export class AcpClient extends EventEmitter {
     return !!this.init?.agentCapabilities?.promptCapabilities?.image;
   }
 
-  async newSession(cwd: string, preferredModes: string[] = []): Promise<NewSessionResult> {
+  /** Result of the last model request, for logging. */
+  modelOutcome: ModelOutcome = { status: 'default' };
+  /** Models the last opened session offered. */
+  sessionModels: SessionModels | null = null;
+
+  async newSession(cwd: string, preferredModes: string[] = [], model?: string): Promise<NewSessionResult> {
     let res: NewSessionResult;
     try {
       res = await this.request<NewSessionResult>('session/new', { cwd, mcpServers: [] });
@@ -155,14 +203,17 @@ export class AcpClient extends EventEmitter {
       res = await this.request<NewSessionResult>('session/new', { cwd, mcpServers: [] });
     }
     await this.applyMode(res, preferredModes);
+    await this.applyModel(res, model);
     return res;
   }
 
-  async loadSession(sessionId: string, cwd: string, preferredModes: string[] = []): Promise<boolean> {
+  async loadSession(sessionId: string, cwd: string, preferredModes: string[] = [], model?: string): Promise<boolean> {
     if (!this.init?.agentCapabilities?.loadSession) return false;
     try {
       const res = await this.request<NewSessionResult | null>('session/load', { sessionId, cwd, mcpServers: [] });
-      await this.applyMode({ sessionId, modes: res?.modes ?? null }, preferredModes);
+      const r: NewSessionResult = { ...(res ?? {}), sessionId };
+      await this.applyMode(r, preferredModes);
+      await this.applyModel(r, model);
       return true;
     } catch {
       return false;
@@ -180,6 +231,36 @@ export class AcpClient extends EventEmitter {
         } catch {}
         return;
       }
+    }
+  }
+
+  /**
+   * Switches the session to `model` (a model id the agent lists). Empty means the
+   * CLI's own default, so nothing is sent. A failure never stops the task: the
+   * session keeps the agent's default and `modelOutcome` says why.
+   */
+  private async applyModel(res: NewSessionResult, model?: string) {
+    const sm = sessionModels(res);
+    this.sessionModels = sm;
+    const want = model?.trim();
+    if (!want) {
+      this.modelOutcome = { status: 'default' };
+      return;
+    }
+    if (!sm) {
+      this.modelOutcome = { status: 'unsupported', model: want };
+      return;
+    }
+    if (sm.current === want) {
+      this.modelOutcome = { status: 'already', model: want };
+      return;
+    }
+    try {
+      if (sm.via === 'config') await this.request('session/set_config_option', { sessionId: res.sessionId, configId: sm.configId, value: want });
+      else await this.request('session/set_model', { sessionId: res.sessionId, modelId: want });
+      this.modelOutcome = { status: 'set', model: want };
+    } catch (e: any) {
+      this.modelOutcome = { status: 'failed', model: want, error: String(e?.message ?? e) };
     }
   }
 
@@ -296,6 +377,33 @@ export function pickLoginMethod(methods: AuthMethod[]): AuthMethod | undefined {
     if (m) return m;
   }
   return notKey[0];
+}
+
+/** The model picker a session offers: a `model` config option, else the older `models` field. */
+export function sessionModels(res: NewSessionResult | null | undefined): SessionModels | null {
+  const opt = (res?.configOptions ?? []).find((o) => (o.category === 'model' || (!o.category && o.id === 'model')) && (o.type ?? 'select') === 'select');
+  if (opt) {
+    const flat: SelectValue[] = [];
+    for (const o of opt.options ?? []) {
+      if (o && 'group' in o && Array.isArray(o.options)) flat.push(...o.options);
+      else if (o && typeof (o as SelectValue).value === 'string') flat.push(o as SelectValue);
+    }
+    return {
+      via: 'config',
+      configId: opt.id,
+      current: typeof opt.currentValue === 'string' ? opt.currentValue : undefined,
+      models: flat.map((v) => ({ id: v.value, name: v.name || v.value, ...(v.description ? { description: v.description } : {}) })),
+    };
+  }
+  const m = res?.models;
+  if (m && Array.isArray(m.availableModels)) {
+    return {
+      via: 'legacy',
+      current: m.currentModelId,
+      models: m.availableModels.map((x) => ({ id: x.modelId, name: x.name || x.modelId, ...(x.description ? { description: x.description } : {}) })),
+    };
+  }
+  return null;
 }
 
 /** Text of a content block or list of blocks inside a session update. */

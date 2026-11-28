@@ -1,11 +1,58 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getSettings, runtimeAgent } from '../config.ts';
+import { dirs, getSettings, runtimeAgent } from '../config.ts';
+import { emit } from '../events.ts';
 import type { JobContext } from '../jobs.ts';
-import { AcpClient, AuthRequiredError, contentText, type ContentBlock, type SessionUpdate } from './client.ts';
+import { AcpClient, AuthRequiredError, contentText, type ContentBlock, type ModelOutcome, type SessionModels, type SessionUpdate } from './client.ts';
 import { claudeAuthStatus, describeAgentAuth, describeStatus, findInstalledClaude, isClaudeAgent, launchEnv, presentBlockedVars } from './claude.ts';
-import type { AgentProvider } from '../../../shared/types.ts';
+import type { AgentModelList, AgentProvider } from '../../../shared/types.ts';
+
+// ---- models each agent offers (remembered from the last session it opened) ----
+
+const modelsFile = path.join(dirs.db, 'agent-models.json');
+
+export function getModelLists(): Record<string, AgentModelList> {
+  try {
+    return JSON.parse(fs.readFileSync(modelsFile, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function rememberModels(agentId: string, sm: SessionModels | null) {
+  if (!sm || !sm.models.length) return;
+  const all = getModelLists();
+  const prev = all[agentId];
+  const next: AgentModelList = { models: sm.models, current: sm.current ?? prev?.current, fetchedAt: new Date().toISOString() };
+  if (prev && JSON.stringify({ ...prev, fetchedAt: '' }) === JSON.stringify({ ...next, fetchedAt: '' })) return;
+  all[agentId] = next;
+  try {
+    fs.writeFileSync(modelsFile + '.tmp', JSON.stringify(all, null, 2));
+    fs.renameSync(modelsFile + '.tmp', modelsFile);
+    emit({ type: 'changed', collection: 'settings' });
+  } catch {}
+}
+
+function logModel(ctx: JobContext, agent: AgentProvider, o: ModelOutcome, sm: SessionModels | null) {
+  switch (o.status) {
+    case 'default':
+      ctx.log('info', `모델: CLI 기본값${sm?.current ? ` (${sm.current})` : ''}`);
+      break;
+    case 'set':
+    case 'already':
+      ctx.log('info', `모델: ${o.model}`);
+      break;
+    case 'unsupported':
+      ctx.log('error', `${agent.label}은(는) ACP로 모델을 바꿀 수 없어서 '${o.model}' 대신 CLI 기본 모델로 진행합니다`);
+      break;
+    case 'failed': {
+      const known = sm?.models.length ? ` (고를 수 있는 모델: ${sm.models.map((m) => m.id).join(', ')})` : '';
+      ctx.log('error', `모델 '${o.model}'로 바꾸지 못해 CLI 기본 모델로 진행합니다: ${o.error}${known}`);
+      break;
+    }
+  }
+}
 
 export function getAgent(id?: string): AgentProvider {
   const s = getSettings();
@@ -19,6 +66,7 @@ export function getAgent(id?: string): AgentProvider {
 interface Live {
   client: AcpClient;
   agentId: string;
+  model?: string;
   sessionId: string;
   cwd: string;
   timer: NodeJS.Timeout | null;
@@ -222,7 +270,7 @@ export async function runAgentTask(ctx: JobContext, o: AgentTaskOptions): Promis
 
 async function runOnce(ctx: JobContext, o: AgentTaskOptions, agent: AgentProvider): Promise<AgentTaskResult> {
   let live = o.sessionKey ? pool.get(o.sessionKey) : undefined;
-  if (live && (!live.client.alive || live.agentId !== agent.id || live.cwd !== o.cwd)) {
+  if (live && (!live.client.alive || live.agentId !== agent.id || (live.model ?? '') !== (agent.model ?? '') || live.cwd !== o.cwd)) {
     dropSession(o.sessionKey!);
     live = undefined;
   }
@@ -242,13 +290,15 @@ async function runOnce(ctx: JobContext, o: AgentTaskOptions, agent: AgentProvide
       const init = await client.start();
       const name = init.agentInfo?.title || init.agentInfo?.name || agent.label;
       ctx.log('info', `${name}${init.agentInfo?.version ? ' ' + init.agentInfo.version : ''} 연결됨 (ACP v${init.protocolVersion})`);
-      if (o.resumeSessionId && (await client.loadSession(o.resumeSessionId, o.cwd, agent.preferredModes))) {
+      if (o.resumeSessionId && (await client.loadSession(o.resumeSessionId, o.cwd, agent.preferredModes, agent.model))) {
         sessionId = o.resumeSessionId;
         resumed = true;
         ctx.log('info', '이전 세션을 불러왔습니다');
       } else {
-        sessionId = (await client.newSession(o.cwd, agent.preferredModes)).sessionId;
+        sessionId = (await client.newSession(o.cwd, agent.preferredModes, agent.model)).sessionId;
       }
+      rememberModels(agent.id, client.sessionModels);
+      logModel(ctx, agent, client.modelOutcome, client.sessionModels);
     } catch (e) {
       early.detach();
       client.kill();
@@ -280,7 +330,7 @@ async function runOnce(ctx: JobContext, o: AgentTaskOptions, agent: AgentProvide
   ctx.signal.removeEventListener('abort', onAbort);
   ctx.check();
   ctx.log('info', `에이전트 응답 종료 (${stopReason})`);
-  if (o.sessionKey) park(o.sessionKey, { client, agentId: agent.id, sessionId, cwd: o.cwd, timer: null });
+  if (o.sessionKey) park(o.sessionKey, { client, agentId: agent.id, model: agent.model, sessionId, cwd: o.cwd, timer: null });
   else client.close();
   if (stopReason === 'refusal') throw new Error('에이전트가 요청을 거절했습니다');
   return { sessionId, text: logging.text(), stopReason, resumed };
@@ -318,8 +368,13 @@ async function testOnce(ctx: JobContext, agent: AgentProvider, withPrompt: boole
     ctx.log('info', `연결됨: ${init.agentInfo?.title || init.agentInfo?.name || agent.label} ${init.agentInfo?.version ?? ''}`);
     ctx.log('info', `이미지 입력: ${client.supportsImages() ? '지원' : '미지원'} · 세션 불러오기: ${init.agentCapabilities?.loadSession ? '지원' : '미지원'}`);
     if (init.authMethods?.length) ctx.log('info', `로그인 방식: ${init.authMethods.map((m) => m.id).join(', ')}`);
-    const s = await client.newSession(dir, agent.preferredModes);
+    const s = await client.newSession(dir, agent.preferredModes, agent.model);
     ctx.log('info', `세션 생성 성공${s.modes ? ` · 모드: ${s.modes.availableModes.map((m) => m.id).join(', ')}` : ''}`);
+    const sm = client.sessionModels;
+    rememberModels(agent.id, sm);
+    if (sm?.models.length) ctx.log('info', `고를 수 있는 모델: ${sm.models.map((m) => (m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id)).join(', ')}`);
+    else ctx.log('info', '이 에이전트는 ACP로 모델 목록을 알려주지 않아요');
+    logModel(ctx, agent, client.modelOutcome, sm);
     if (withPrompt) {
       const r = await client.prompt(s.sessionId, [{ type: 'text', text: 'Reply with exactly: OK' }]);
       ctx.log('info', `응답 완료 (${r.stopReason}): ${logging.text().trim().slice(0, 200)}`);
