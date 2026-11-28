@@ -108,8 +108,15 @@ process.stdin.on('data', async (d) => {
     }
     const { id, method, params } = msg;
     try {
-      if (method === 'initialize')
+      if (method === 'initialize') {
         send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false, promptCapabilities: { image: true } }, agentInfo: { name: 'mock-agent', version: '1.0' }, authMethods: [] } });
+        // Like claude-agent-acp: report the sign-in, and whether an API key reached us.
+        send({ method: '_auth/status_update', params: { authStatus: { kind: 'account', label: 'Mock login', detail: process.env.ANTHROPIC_API_KEY ? 'api-key-leaked' : 'subscription' } } });
+      }
+      // MOCK_NEEDS_EXECUTABLE: act like a bundled CLI that cannot see the login until
+      // CLAUDE_CODE_EXECUTABLE points at the user's own CLI.
+      else if (method === 'session/prompt' && process.env.MOCK_NEEDS_EXECUTABLE && !process.env.CLAUDE_CODE_EXECUTABLE)
+        send({ id, error: { code: -32000, message: 'Authentication required' } });
       else if (method === 'session/new') {
         const sid = 'sess_' + Math.random().toString(36).slice(2);
         sessions.set(sid, params.cwd);

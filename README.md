@@ -18,6 +18,14 @@ API 키를 쓰지 않습니다. 이 컴퓨터에 **로그인된 CLI**를 [Agent 
 
 명령과 인자는 **설정** 페이지에서 바꿀 수 있고, "연결 확인"으로 로그인 상태를 바로 볼 수 있어요. 작업마다 어떤 에이전트를 쓸지 고를 수 있습니다. 에이전트는 작업 폴더 안에서 자기 파일·셸 도구로 일하고, 권한 요청은 자동으로 승인됩니다(로컬 전용이라서).
 
+### Claude Code에서 "Authentication required"가 날 때
+
+`claude-agent-acp`는 자기 안에 들어 있는 Claude CLI로 일하고, 그 CLI가 로그인 정보를 못 찾으면 이 오류를 냅니다. Motionary는 이렇게 대응합니다.
+
+- Motionary를 띄운 환경의 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`(구독 로그인보다 우선하고, 오래된 키면 로그인 오류가 남)과 Claude Code 세션 안에서 띄웠을 때 생기는 `CLAUDECODE` 계열 변수는 에이전트에 넘기지 않습니다. API 키를 일부러 쓰려면 설정의 에이전트 `env`에 직접 넣으세요.
+- 그래도 인증 오류가 나면, PATH(와 `~/.claude/local`, `~/.local/bin`, `/opt/homebrew/bin`)에서 설치된 `claude`를 찾아 `claude auth status`로 로그인을 확인하고, 로그인되어 있으면 `CLAUDE_CODE_EXECUTABLE`로 그 CLI를 쓰게 해서 한 번 다시 시도합니다. 성공하면 서버가 켜져 있는 동안 계속 그 CLI를 씁니다.
+- 작업 로그에 에이전트가 보고한 인증 상태와 설치된 CLI의 로그인 상태가 남습니다. 둘 다 안 되면 터미널에서 `claude auth status`를 확인하고 `claude` → `/login`으로 구독 계정에 로그인하세요.
+
 ## 준비물
 
 - Node 20+

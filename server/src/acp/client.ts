@@ -68,6 +68,8 @@ export interface AcpClientOptions {
   args: string[];
   cwd: string;
   env?: Record<string, string>;
+  /** Variables removed from the inherited environment (before `env` is applied). */
+  unsetEnv?: string[];
   /** Permission policy; Motionary runs locally for one user, so the default approves. */
   approve?: (req: any) => 'allow' | 'reject';
 }
@@ -76,7 +78,7 @@ type Pending = { resolve: (v: any) => void; reject: (e: any) => void; method: st
 
 /**
  * Events: 'update' (sessionId, SessionUpdate), 'stderr' (line), 'permission' (title, optionName),
- * 'exit' (code).
+ * 'auth' (status object the agent reports about its own sign-in), 'exit' (code).
  */
 export class AcpClient extends EventEmitter {
   private child: ChildProcess | null = null;
@@ -95,7 +97,9 @@ export class AcpClient extends EventEmitter {
   }
 
   async start(): Promise<InitializeResult> {
-    const env = { ...process.env, ...(this.opts.env ?? {}) };
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of this.opts.unsetEnv ?? []) delete env[k];
+    Object.assign(env, this.opts.env ?? {});
     const child = spawn(this.opts.command, this.opts.args, spawnOpts({ cwd: this.opts.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }));
     this.child = child;
     const spawned = new Promise<void>((resolve, reject) => {
@@ -279,6 +283,8 @@ export class AcpClient extends EventEmitter {
 
   private handleNotification(method: string, params: any) {
     if (method === 'session/update' && params?.update) this.emit('update', params.sessionId, params.update as SessionUpdate);
+    // claude-agent-acp reports which identity its Claude CLI signed in with.
+    else if ((method === '_auth/status_update' || method === 'auth/status_update') && params) this.emit('auth', params.authStatus ?? params);
   }
 }
 
