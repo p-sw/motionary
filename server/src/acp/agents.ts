@@ -4,6 +4,7 @@ import path from 'node:path';
 import { getSettings, runtimeAgent } from '../config.ts';
 import type { JobContext } from '../jobs.ts';
 import { AcpClient, AuthRequiredError, contentText, type ContentBlock, type SessionUpdate } from './client.ts';
+import { claudeAuthStatus, describeAgentAuth, describeStatus, findInstalledClaude, isClaudeAgent, launchEnv, presentBlockedVars } from './claude.ts';
 import type { AgentProvider } from '../../../shared/types.ts';
 
 export function getAgent(id?: string): AgentProvider {
@@ -124,9 +125,14 @@ function attachLogging(client: AcpClient, ctx: JobContext) {
   };
   const onStderr = (l: string) => ctx.log('stderr', l.slice(0, 2000));
   const onPerm = (title: string, opt: string) => ctx.log('info', `권한 자동 승인: ${title || '도구 사용'} (${opt})`);
+  const onAuth = (st: any) => {
+    const d = describeAgentAuth(st);
+    if (d) ctx.log('info', `에이전트 인증 상태: ${d}`, 'agent-auth');
+  };
   client.on('update', onUpdate);
   client.on('stderr', onStderr);
   client.on('permission', onPerm);
+  client.on('auth', onAuth);
   return {
     text: () => fullText,
     reset: () => (fullText = ''),
@@ -135,6 +141,7 @@ function attachLogging(client: AcpClient, ctx: JobContext) {
       client.off('update', onUpdate);
       client.off('stderr', onStderr);
       client.off('permission', onPerm);
+      client.off('auth', onAuth);
     },
   };
 }
@@ -151,9 +158,69 @@ function imageBlocks(files: string[]): ContentBlock[] {
   return out;
 }
 
+/** Claude Code: the installed `claude` CLI, once it has fixed a sign-in for this server run. */
+let claudeExecutable: string | undefined;
+
+/** For tests. */
+export function resetClaudeExecutable() {
+  claudeExecutable = undefined;
+}
+
+function newClient(agent: AgentProvider, cwd: string) {
+  return new AcpClient({ command: agent.command, args: agent.args, cwd, ...launchEnv(agent, claudeExecutable) });
+}
+
+/**
+ * claude-agent-acp runs its own bundled Claude CLI. When that copy reports "not logged in"
+ * but the user's installed `claude` is signed in, switch the adapter to the installed one.
+ * Returns true when a retry is worth it.
+ */
+async function claudeFallback(ctx: JobContext, agent: AgentProvider): Promise<boolean> {
+  if (!isClaudeAgent(agent) || claudeExecutable || agent.env?.CLAUDE_CODE_EXECUTABLE || process.env.CLAUDE_CODE_EXECUTABLE) return false;
+  const bin = findInstalledClaude();
+  if (!bin) {
+    ctx.log('info', '설치된 claude CLI를 PATH에서 찾지 못했습니다');
+    return false;
+  }
+  const st = await claudeAuthStatus(bin, agent);
+  ctx.log('info', `설치된 Claude CLI(${bin}) 로그인 상태: ${describeStatus(st)}`);
+  if (!st?.loggedIn) return false;
+  claudeExecutable = bin;
+  ctx.log('info', '에이전트 내장 CLI 대신 설치된 Claude CLI로 다시 연결합니다');
+  return true;
+}
+
+function authError(agent: AgentProvider, e: AuthRequiredError): Error {
+  const lines = [`${agent.label} 인증에 실패했습니다 (${e.message}).`];
+  if (isClaudeAgent(agent)) {
+    const blocked = presentBlockedVars();
+    if (blocked.length) lines.push(`Motionary를 실행한 환경의 ${blocked.join(', ')} 변수는 구독 로그인을 쓰도록 에이전트에 넘기지 않았습니다.`);
+    lines.push('터미널에서 `claude auth status`로 로그인 상태를 확인하고, 로그인되어 있지 않으면 `claude` 실행 후 /login 으로 Claude 구독 계정에 로그인해 주세요.');
+  } else lines.push('터미널에서 CLI에 먼저 로그인해 주세요.');
+  return new Error(lines.join('\n'));
+}
+
 /** Runs one prompt turn on a local CLI agent over ACP, streaming its work into the job log. */
 export async function runAgentTask(ctx: JobContext, o: AgentTaskOptions): Promise<AgentTaskResult> {
   const agent = getAgent(o.agentId);
+  try {
+    return await runOnce(ctx, o, agent);
+  } catch (e) {
+    if (!(e instanceof AuthRequiredError)) throw e;
+    ctx.log('error', `인증 오류: ${e.message}`);
+    if (!ctx.signal.aborted && (await claudeFallback(ctx, agent))) {
+      try {
+        return await runOnce(ctx, o, agent);
+      } catch (e2) {
+        if (e2 instanceof AuthRequiredError) throw authError(agent, e2);
+        throw e2;
+      }
+    }
+    throw authError(agent, e);
+  }
+}
+
+async function runOnce(ctx: JobContext, o: AgentTaskOptions, agent: AgentProvider): Promise<AgentTaskResult> {
   let live = o.sessionKey ? pool.get(o.sessionKey) : undefined;
   if (live && (!live.client.alive || live.agentId !== agent.id || live.cwd !== o.cwd)) {
     dropSession(o.sessionKey!);
@@ -169,7 +236,7 @@ export async function runAgentTask(ctx: JobContext, o: AgentTaskOptions): Promis
     ctx.log('info', `${agent.label} 세션을 이어서 사용합니다`);
   } else {
     ctx.log('cmd', `${agent.command} ${agent.args.join(' ')}`);
-    client = new AcpClient({ command: agent.command, args: agent.args, cwd: o.cwd, env: agent.env });
+    client = newClient(agent, o.cwd);
     const early = attachLogging(client, ctx);
     try {
       const init = await client.start();
@@ -185,8 +252,6 @@ export async function runAgentTask(ctx: JobContext, o: AgentTaskOptions): Promis
     } catch (e) {
       early.detach();
       client.kill();
-      if (e instanceof AuthRequiredError)
-        throw new Error(`${agent.label}에 로그인되어 있지 않습니다. 터미널에서 CLI에 먼저 로그인해 주세요. (${e.message})`);
       throw e;
     }
     early.detach();
@@ -226,8 +291,26 @@ export async function testAgent(ctx: JobContext, agentId: string, withPrompt: bo
   const found = getSettings().agents.find((a) => a.id === agentId);
   if (!found) throw new Error(`알 수 없는 에이전트: ${agentId}`);
   const agent = runtimeAgent(found);
+  try {
+    await testOnce(ctx, agent, withPrompt);
+  } catch (e) {
+    if (!(e instanceof AuthRequiredError)) throw e;
+    ctx.log('error', `인증 오류: ${e.message}`);
+    if (await claudeFallback(ctx, agent)) {
+      try {
+        return await testOnce(ctx, agent, withPrompt);
+      } catch (e2) {
+        if (e2 instanceof AuthRequiredError) throw authError(agent, e2);
+        throw e2;
+      }
+    }
+    throw authError(agent, e);
+  }
+}
+
+async function testOnce(ctx: JobContext, agent: AgentProvider, withPrompt: boolean) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'motionary-test-'));
-  const client = new AcpClient({ command: agent.command, args: agent.args, cwd: dir, env: agent.env });
+  const client = newClient(agent, dir);
   const logging = attachLogging(client, ctx);
   ctx.log('cmd', `${agent.command} ${agent.args.join(' ')}`);
   try {
@@ -241,9 +324,6 @@ export async function testAgent(ctx: JobContext, agentId: string, withPrompt: bo
       const r = await client.prompt(s.sessionId, [{ type: 'text', text: 'Reply with exactly: OK' }]);
       ctx.log('info', `응답 완료 (${r.stopReason}): ${logging.text().trim().slice(0, 200)}`);
     }
-  } catch (e) {
-    if (e instanceof AuthRequiredError) throw new Error(`${agent.label} 로그인이 필요합니다. 터미널에서 CLI에 로그인해 주세요. (${e.message})`);
-    throw e;
   } finally {
     logging.detach();
     client.close();
