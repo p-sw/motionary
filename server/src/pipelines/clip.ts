@@ -10,7 +10,8 @@ import { libPath, opuscarStatus, styleExists } from '../opuscar.ts';
 import { clipBrief, clipInstructions, clipRevisionPrompt, clipStartPrompt, notesText, techniqueDoc, techniqueFiles } from '../prompts.ts';
 import { techniqueDir } from './analyze.ts';
 import { ensureNarration, muxClip, sfxUploadDir } from './narration.ts';
-import type { Clip, ClipSettings, ClipVersion, TimeNote, TimelineSegment } from '../../../shared/types.ts';
+import { clipSegments, segmentsScript, segmentsTechniques } from '../../../shared/segments.ts';
+import type { Clip, ClipSegment, ClipSettings, ClipVersion, TimeNote, TimelineSegment } from '../../../shared/types.ts';
 
 export const clipDir = (id: string) => path.join(dirs.clips, id);
 export const projectDir = (id: string) => path.join(clipDir(id), 'project');
@@ -53,19 +54,54 @@ export function createClip(input: Partial<Clip>): Clip {
   return db.clips.put(c);
 }
 
-export function addPhoto(clipId: string, tmpPath: string, originalName: string) {
+export function addPhoto(clipId: string, tmpPath: string, originalName: string, segmentId: string | null = null) {
   const ext = (path.extname(originalName) || '.jpg').toLowerCase();
   const c = db.clips.must(clipId);
   const file = `photo_${pad(c.photos.length + 1)}_${newId()}${ext}`;
   const dest = path.join(projectDir(clipId), 'assets', file);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.renameSync(tmpPath, dest);
-  return db.clips.update(clipId, (v) => v.photos.push({ file, name: originalName }));
+  return db.clips.update(clipId, (v) => {
+    // An older clip gets its rows the first time a photo goes into one.
+    if (segmentId && !v.segments?.length) setSegments(v, clipSegments(v));
+    v.photos.push({ file, name: originalName });
+    if (segmentId) {
+      const g = v.segments!.find((x) => x.id === segmentId);
+      if (g) g.photos.push(file);
+    }
+  });
+}
+
+/**
+ * Replaces the clip's rows (from the Create page) and rebuilds what depends on them:
+ * the narration script and the list of techniques. Unknown photos and techniques are dropped.
+ */
+export function setSegments(c: Clip, input: unknown[]) {
+  const photos = new Set(c.photos.map((p) => p.file));
+  const seen = new Set<string>();
+  const segs: ClipSegment[] = [];
+  for (const x of input.slice(0, 200) as any[]) {
+    let id = String(x?.id || '') || newId('g');
+    if (seen.has(id)) id = newId('g');
+    seen.add(id);
+    segs.push({
+      id,
+      photos: (Array.isArray(x?.photos) ? x.photos.map(String) : []).filter((f: string) => photos.has(f)),
+      script: String(x?.script ?? '').slice(0, 20000),
+      techniqueIds: (Array.isArray(x?.techniqueIds) ? x.techniqueIds.map(String) : []).filter((t: string) => db.techniques.get(t)),
+    });
+  }
+  c.segments = segs;
+  c.script = segmentsScript(segs);
+  c.techniqueIds = segmentsTechniques(segs);
 }
 
 export function removePhoto(clipId: string, file: string) {
   fs.rmSync(path.join(projectDir(clipId), 'assets', path.basename(file)), { force: true });
-  return db.clips.update(clipId, (v) => (v.photos = v.photos.filter((p) => p.file !== file)));
+  return db.clips.update(clipId, (v) => {
+    v.photos = v.photos.filter((p) => p.file !== file);
+    for (const g of v.segments ?? []) g.photos = g.photos.filter((f) => f !== file);
+  });
 }
 
 export function addSfxFile(clipId: string, tmpPath: string, originalName: string) {

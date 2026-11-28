@@ -11,7 +11,7 @@ import { frameAt, toolVersion } from './media/ffmpeg.ts';
 import { isYoutubeUrl } from './media/youtube.ts';
 import { listStyles, opuscarStatus, setupOpuscar } from './opuscar.ts';
 import { normCategory, retryAnalysis, sourceDir, startAnalysis, techniqueDir } from './pipelines/analyze.ts';
-import { addPhoto, addSfxFile, createClip, deleteClip, generateClip, projectDir, remixClip, removePhoto, removeSfxFile, reviseClip, versionFile } from './pipelines/clip.ts';
+import { addPhoto, addSfxFile, createClip, deleteClip, generateClip, projectDir, remixClip, removePhoto, removeSfxFile, reviseClip, setSegments, versionFile } from './pipelines/clip.ts';
 import { cleanCues, ensureNarration, mixFile, sfxUploadDir, voiceFile } from './pipelines/narration.ts';
 import { builtinSfx } from './media/sfx.ts';
 import { elevenVoices, findEdgeTts, sayVoices } from './media/tts.ts';
@@ -26,6 +26,12 @@ const wrap = (fn: H) => (req: Request, res: Response, next: NextFunction) => Pro
 const bad = (msg: string, status = 400) => Object.assign(new Error(msg), { status });
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const p = (req: Request, k: string) => String(req.params[k]);
+
+/** Multer hands over non-ASCII file names as Latin-1; read them back as UTF-8 (e.g. Korean names). */
+function fileName(name: string) {
+  const u = Buffer.from(name, 'latin1').toString('utf8');
+  return /[^\x00-\xff]/.test(name) || u.includes('\ufffd') ? name : u;
+}
 
 function cleanNotes(notes: any): TimeNote[] {
   if (!Array.isArray(notes)) return [];
@@ -302,6 +308,7 @@ export function apiRouter() {
           if (typeof b.title === 'string') c.title = b.title.trim() || c.title;
           if (typeof b.script === 'string') c.script = b.script;
           if (Array.isArray(b.techniqueIds)) c.techniqueIds = b.techniqueIds.map(String).filter((id: string) => db.techniques.get(id));
+          if (Array.isArray(b.segments)) setSegments(c, b.segments);
           if (b.baseStyle !== undefined) c.baseStyle = str(b.baseStyle) || null;
           if (b.settings && typeof b.settings === 'object') c.settings = { ...c.settings, ...b.settings };
           if (b.sfx !== undefined) c.sfx = cleanCues(b.sfx);
@@ -324,7 +331,9 @@ export function apiRouter() {
     wrap((q, s) => {
       const id = p(q, 'id');
       db.clips.must(id);
-      for (const f of (q.files as Express.Multer.File[]) ?? []) addPhoto(id, f.path, f.originalname);
+      // ?segment=<row id> also puts the photos in that row.
+      const segment = str(q.query.segment) || null;
+      for (const f of (q.files as Express.Multer.File[]) ?? []) addPhoto(id, f.path, fileName(f.originalname), segment);
       s.json(db.clips.must(id));
     }),
   );
@@ -353,7 +362,7 @@ export function apiRouter() {
     wrap((q, s) => {
       const id = p(q, 'id');
       db.clips.must(id);
-      for (const f of (q.files as Express.Multer.File[]) ?? []) addSfxFile(id, f.path, f.originalname);
+      for (const f of (q.files as Express.Multer.File[]) ?? []) addSfxFile(id, f.path, fileName(f.originalname));
       s.json(db.clips.must(id));
     }),
   );
@@ -453,6 +462,11 @@ function deleteTechnique(id: string) {
   if (!db.techniques.get(id)) return;
   fs.rmSync(techniqueDir(id), { recursive: true, force: true });
   db.techniques.delete(id);
-  for (const c of db.clips.all()) if (c.techniqueIds.includes(id)) db.clips.update(c.id, (v) => (v.techniqueIds = v.techniqueIds.filter((x) => x !== id)));
+  for (const c of db.clips.all())
+    if (c.techniqueIds.includes(id) || c.segments?.some((g) => g.techniqueIds.includes(id)))
+      db.clips.update(c.id, (v) => {
+        v.techniqueIds = v.techniqueIds.filter((x) => x !== id);
+        for (const g of v.segments ?? []) g.techniqueIds = g.techniqueIds.filter((x) => x !== id);
+      });
   for (const src of db.sources.all()) if (src.techniqueIds.includes(id)) db.sources.update(src.id, (v) => (v.techniqueIds = v.techniqueIds.filter((x) => x !== id)));
 }

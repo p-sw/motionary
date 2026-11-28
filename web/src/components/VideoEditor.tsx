@@ -49,6 +49,21 @@ export default function VideoEditor(p: Props) {
   const [markOut, setMarkOut] = useState<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [editingId, setEditingId] = useState<string | null>(null);
+  // Seconds the < and > buttons (and keys) jump; remembered in this browser.
+  const [step, setStepState] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem('motionary.step'));
+      return v > 0 ? v : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const setStep = (v: number) => {
+    setStepState(v);
+    try {
+      localStorage.setItem('motionary.step', String(v));
+    } catch {}
+  };
   const fps = p.fps || 24;
   const D = Math.max(0.01, dur || p.duration || 0.01);
 
@@ -109,13 +124,27 @@ export default function VideoEditor(p: Props) {
     setMarkOut(null);
   }, [p, t, markIn, markOut]);
 
-  // Keyboard: space, ←/→ (frame; shift = 1 s), I / O marks, N note, J/K/L.
+  const jump = useCallback(
+    (dir: 1 | -1) => {
+      video.current?.pause();
+      seek(t + dir * step);
+    },
+    [seek, t, step],
+  );
+
+  // Keyboard: space, < / > (step), ←/→ (frame; shift = 1 s), I / O marks, N note, J/K/L.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const step = e.shiftKey ? 1 : 1 / fps;
-      if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
+      if (e.key === '>' || e.key === '.') {
+        e.preventDefault();
+        jump(1);
+      } else if (e.key === '<' || e.key === ',') {
+        e.preventDefault();
+        jump(-1);
+      } else if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
         e.preventDefault();
         toggle();
       } else if (e.key === 'ArrowLeft' || e.key === 'j' || e.key === 'J') {
@@ -136,7 +165,7 @@ export default function VideoEditor(p: Props) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [t, fps, seek, toggle, addNote, D]);
+  }, [t, fps, seek, toggle, addNote, D, jump]);
 
   // Scrub on the timeline.
   const scrubFrom = (clientX: number) => {
@@ -200,11 +229,32 @@ export default function VideoEditor(p: Props) {
       </div>
 
       <div className="transport">
-        <button className="btn icon" onClick={() => seek(t - 1 / fps)} title="이전 프레임 (←)">
-          ◀︎❙
-        </button>
         <button className="btn icon primary" onClick={toggle} title="재생/정지 (Space)">
           {playing ? '❚❚' : '▶'}
+        </button>
+        <button className="btn small" onClick={() => jump(-1)} title={`${step}초 뒤로 (<)`}>
+          ‹ 뒤로
+        </button>
+        <button className="btn small" onClick={() => jump(1)} title={`${step}초 앞으로 (>)`}>
+          앞으로 ›
+        </button>
+        <label className="small muted row gap" title="뒤로/앞으로 한 번에 움직이는 시간">
+          간격
+          <input
+            className="step-input"
+            type="number"
+            min={0.04}
+            step={0.5}
+            value={step}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (v > 0) setStep(Math.min(600, v));
+            }}
+          />
+          초
+        </label>
+        <button className="btn icon" onClick={() => seek(t - 1 / fps)} title="이전 프레임 (←)">
+          ◀︎❙
         </button>
         <button className="btn icon" onClick={() => seek(t + 1 / fps)} title="다음 프레임 (→)">
           ❙▶︎
@@ -227,8 +277,13 @@ export default function VideoEditor(p: Props) {
           끝 {markOut != null ? fmtTime(markOut) : 'O'}
         </button>
         {!p.readOnly && p.onNotesChange && (
-          <button className="btn small accent" onClick={addNote} title="지금 위치(또는 표시한 구간)에 수정 노트 추가 (N)">
-            + 수정 노트
+          <button className="btn small accent" onClick={addNote} title="지금 위치(또는 표시한 구간)에 수정사항 추가 (N)">
+            + 수정 추가
+          </button>
+        )}
+        {p.onSubmit && !p.readOnly && (
+          <button className="btn small primary" disabled={!ready.length || p.busy} onClick={() => p.onSubmit!(ready)} title="적어 둔 수정사항을 AI에게 보내요">
+            {p.submitLabel ?? '수정사항 적용'} {ready.length > 0 && `(${ready.length})`}
           </button>
         )}
         <span className="grow" />
@@ -283,21 +338,15 @@ export default function VideoEditor(p: Props) {
           <div className="playhead" style={{ left: pct(t) }} />
         </div>
       </div>
-      <div className="hint muted small">Space 재생 · ←/→ 프레임 이동 (Shift: 1초) · I/O 구간 표시 · N 수정 노트</div>
+      <div className="hint muted small">Space 재생 · &lt; / &gt; 간격만큼 이동 · ←/→ 프레임 이동 (Shift: 1초) · I/O 구간 표시 · N 수정 추가</div>
 
       {p.onNotesChange && (
         <div className="notes">
           <div className="notes-head">
-            <h4>수정 노트 {p.notes.length > 0 && <span className="muted">({p.notes.length})</span>}</h4>
-            <span className="grow" />
-            {p.onSubmit && !p.readOnly && (
-              <button className="btn primary" disabled={!ready.length || p.busy} onClick={() => p.onSubmit!(ready)}>
-                {p.submitLabel ?? '수정 요청'} {ready.length > 0 && `(${ready.length})`}
-              </button>
-            )}
+            <h4>수정사항 {p.notes.length > 0 && <span className="muted">({p.notes.length})</span>}</h4>
           </div>
           {p.readOnly && <div className="muted small">이전 버전을 보고 있습니다. 수정 노트는 최신 버전에서 남길 수 있어요.</div>}
-          {!p.notes.length && !p.readOnly && <div className="muted small pad">영상을 보다가 고칠 곳에서 <b>N</b>을 누르거나 "+ 수정 노트"를 눌러 시간과 수정 내용을 남기세요.</div>}
+          {!p.notes.length && !p.readOnly && <div className="muted small pad">영상을 보다가 고칠 곳에서 <b>N</b>을 누르거나 "+ 수정 추가"를 눌러 시간과 수정 내용을 남기고, 다 적었으면 "수정사항 적용"을 누르세요.</div>}
           {p.notes.map((n, i) => (
             <NoteRow
               key={n.id}
@@ -384,8 +433,8 @@ function NoteRow(p: {
         </div>
       </div>
       {!p.readOnly && (
-        <button className="btn ghost small" onClick={p.onRemove} title="노트 삭제">
-          ✕
+        <button className="btn ghost small danger" onClick={p.onRemove} title="이 수정사항 삭제">
+          삭제
         </button>
       )}
     </div>
