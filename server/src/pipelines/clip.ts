@@ -7,7 +7,7 @@ import { dropSession, runAgentTask } from '../acp/agents.ts';
 import { frameAt, probe } from '../media/ffmpeg.ts';
 import { run } from '../proc.ts';
 import { libPath, opuscarStatus, styleExists } from '../opuscar.ts';
-import { clipBrief, clipInstructions, clipRevisionPrompt, clipStartPrompt, notesText, techniqueDoc, techniqueFiles } from '../prompts.ts';
+import { clipBrief, clipInstructions, clipRevisionPrompt, clipStartPrompt, notesText, techniqueDoc, techniqueFiles, type NoteTechniques } from '../prompts.ts';
 import { techniqueDir } from './analyze.ts';
 import { ensureNarration, muxClip, sfxUploadDir } from './narration.ts';
 import { clipSegments, segmentsScript, segmentsTechniques } from '../../../shared/segments.ts';
@@ -172,7 +172,7 @@ export function reviseClip(clipId: string, notes: TimeNote[], opts: { onDone?: (
   const c = db.clips.must(clipId);
   assertIdle(c);
   if (!c.versions.length) throw Object.assign(new Error('아직 만들어진 영상이 없습니다'), { status: 400 });
-  const clean = notes.filter((n) => n.text?.trim());
+  const clean = notes.filter((n) => n.text?.trim() || n.techniqueIds?.length);
   if (!clean.length) throw Object.assign(new Error('수정 내용이 없습니다'), { status: 400 });
   const job = enqueue('clip.revise', `클립 수정: ${c.title}`, clipId, async (ctx) => {
     try {
@@ -342,7 +342,8 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
         stills.push(f);
       } catch {}
     }
-    const text = notesText(notes);
+    const techs = writeNoteTechniques(notes, dir, rdir);
+    const text = notesText(notes, techs);
     fs.writeFileSync(path.join(rdir, 'NOTES.md'), `# Revision ${round}\n\n${text}\n`);
     fs.appendFileSync(path.join(dir, 'REVISIONS.md'), `\n## Round ${round} (v${pad(last.n)} → next)\n\n${text}\n`);
     // Keep the narration and brief current in case the user edited the script or settings.
@@ -353,7 +354,7 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
     await runAgentTask(ctx, {
       agentId: c.agent,
       cwd: dir,
-      prompt: clipRevisionPrompt(round, notes, path.relative(dir, rdir)),
+      prompt: clipRevisionPrompt(round, notes, path.relative(dir, rdir), techs),
       sessionKey: `clip:${clipId}`,
       resumeSessionId: c.agentSessionId,
       images: stills.slice(0, 12),
@@ -368,6 +369,30 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
     });
     throw e;
   }
+}
+
+/** Writes the techniques picked with "추출변경" into the revision folder, for the agent to read. */
+function writeNoteTechniques(notes: TimeNote[], dir: string, rdir: string): NoteTechniques {
+  const out: NoteTechniques = {};
+  const tdir = path.join(rdir, 'techniques');
+  let k = 0;
+  for (const n of notes) {
+    for (const id of n.techniqueIds ?? []) {
+      const t = db.techniques.get(id);
+      if (!t) continue;
+      fs.mkdirSync(tdir, { recursive: true });
+      const base = techniqueFiles([t])[0].path.replace(/^techniques\/\d+-/, `${String(++k).padStart(2, '0')}-`);
+      let ref: string | undefined;
+      const thumb = path.join(techniqueDir(t.id), 'thumb.jpg');
+      if (fs.existsSync(thumb)) {
+        ref = path.relative(dir, path.join(tdir, base.replace(/\.md$/, '.jpg')));
+        fs.copyFileSync(thumb, path.join(dir, ref));
+      }
+      fs.writeFileSync(path.join(tdir, base), techniqueDoc(t, ref));
+      (out[n.id] ??= []).push({ path: path.relative(dir, path.join(tdir, base)), name: t.name });
+    }
+  }
+  return out;
 }
 
 export function deleteClip(id: string) {

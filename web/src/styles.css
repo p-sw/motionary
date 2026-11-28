@@ -1616,3 +1616,18 @@ main {
 .nowrap {
   white-space: nowrap;
 }
+.seg.sel {
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 3px #ffffff55;
+  z-index: 2;
+}
+.note-techs {
+  color: var(--accent2);
+}
+.lane-segs .seg {
+  cursor: pointer;
+}
+.seg.sel {
+  opacity: 1;
+}

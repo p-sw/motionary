@@ -183,6 +183,10 @@ export interface TimeNote {
   text: string;
   /** For sequence notes: fix the merge itself (order, trims, transitions) rather than a clip. */
   scope?: 'clip' | 'sequence';
+  /** The timeline part the note was made on (its label), when one was selected. */
+  label?: string;
+  /** "추출변경": Library techniques to rebuild this part with instead of what it uses now. */
+  techniqueIds?: string[];
 }
 
 export interface TimelineSegment {

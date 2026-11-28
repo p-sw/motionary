@@ -42,6 +42,8 @@ function cleanNotes(notes: any): TimeNote[] {
       end: n?.end == null || n.end === '' ? null : Math.max(0, Number(n.end)),
       text: String(n?.text ?? '').slice(0, 4000),
       scope: n?.scope === 'sequence' ? ('sequence' as const) : ('clip' as const),
+      ...(typeof n?.label === 'string' && n.label.trim() ? { label: n.label.trim().slice(0, 200) } : {}),
+      ...(Array.isArray(n?.techniqueIds) && n.techniqueIds.length ? { techniqueIds: n.techniqueIds.map(String).filter((id: string) => db.techniques.get(id)).slice(0, 20) } : {}),
     }))
     .filter((n) => Number.isFinite(n.start));
 }

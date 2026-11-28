@@ -179,7 +179,7 @@ export function reviseSequence(id: string, notes: TimeNote[]): Sequence {
   assertIdle(seq);
   const last = seq.versions[seq.versions.length - 1];
   if (!last) throw bad('먼저 합친 영상을 만들어 주세요');
-  const clean = notes.filter((n) => n.text?.trim());
+  const clean = notes.filter((n) => n.text?.trim() || n.techniqueIds?.length);
   if (!clean.length) throw bad('수정 내용이 없습니다');
   const { perClip, sequenceNotes } = routeNotes(last.layout, clean);
   for (const g of perClip) {

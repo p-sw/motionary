@@ -145,6 +145,7 @@ export default function ClipEditor() {
               src={`/api/clips/${id}/video/${view!.n}`}
               duration={view!.duration}
               fps={clip.settings.fps}
+              techniqueChange
               segments={view!.segments.map((s) => ({ ...s, sub: s.techniques?.join(', ') }))}
               notes={isLatest ? notes : view!.notes}
               readOnly={!isLatest || working}

@@ -200,18 +200,29 @@ export function clipStartPrompt() {
   return `Read MOTIONARY.md and BRIEF.md in the current folder and follow them: make the clip and render it to out/clip.mp4, with timeline.json.`;
 }
 
-export function notesText(notes: TimeNote[]) {
+/** Technique files written for a revision's "추출변경" notes, by note id. */
+export type NoteTechniques = Record<string, { path: string; name: string }[]>;
+
+export function notesText(notes: TimeNote[], techs: NoteTechniques = {}) {
   return notes
-    .map((n, i) => `${i + 1}. [${fmtTime(n.start)}${n.end != null && n.end > n.start ? `–${fmtTime(n.end)}` : ''}] (${n.start.toFixed(2)}s${n.end != null && n.end > n.start ? `–${n.end.toFixed(2)}s` : ''}) ${n.text.trim()}`)
+    .map((n, i) => {
+      const range = n.end != null && n.end > n.start;
+      const head = `${i + 1}. [${fmtTime(n.start)}${range ? `–${fmtTime(n.end!)}` : ''}] (${n.start.toFixed(2)}s${range ? `–${n.end!.toFixed(2)}s` : ''})${n.label ? ` part "${n.label}":` : ''}`;
+      const t = techs[n.id] ?? [];
+      const change = t.length
+        ? `\n   Change the technique of this part: rebuild it with ${t.map((x) => `\`${x.path}\` (${x.name})`).join(', ')} instead of what it uses now. Read the file${t.length > 1 ? 's' : ''} first. Keep the part's timing and the rest of the clip as they are.`
+        : '';
+      return `${head} ${n.text.trim() || (t.length ? '(no other changes)' : '')}${change}`;
+    })
     .join('\n');
 }
 
-export function clipRevisionPrompt(round: number, notes: TimeNote[], dir: string) {
+export function clipRevisionPrompt(round: number, notes: TimeNote[], dir: string, techs: NoteTechniques = {}) {
   return `If you don't already know this project, read MOTIONARY.md and BRIEF.md in the current folder first: it is an existing clip project (index.html, build.sh, timeline.json, TREATMENT.md, REVISIONS.md).
 
 Revision round ${round}. The user watched the current out/clip.mp4 and wants these changes (times are seconds on the current clip):
 
-${notesText(notes)}
+${notesText(notes, techs)}
 
 Stills at each time are in \`${dir}\`. Make exactly these changes, keep the rest the same, update timeline.json, and re-run build.sh so out/clip.mp4 is the new version.`;
 }
