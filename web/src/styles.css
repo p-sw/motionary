@@ -654,7 +654,7 @@ main {
 }
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 .checks {
@@ -1347,4 +1347,107 @@ main {
 }
 .jobprog-activity > div.latest {
   color: var(--text);
+}
+
+/* ---- narration and sound effects ---- */
+.narration {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: var(--panel2);
+}
+.narration-head select {
+  max-width: 220px;
+}
+.narration p {
+  margin: 6px 0;
+}
+.narration-audio {
+  width: 100%;
+  height: 34px;
+  margin: 4px 0 8px;
+}
+.narration-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 340px;
+  overflow: auto;
+  margin-bottom: 8px;
+}
+.nline {
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+.nline:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+.nline.scene {
+  border-top: 1px dashed var(--line);
+  margin-top: 4px;
+  padding-top: 8px;
+}
+.nline-time {
+  min-width: 64px;
+  font-variant-numeric: tabular-nums;
+}
+.nline-text {
+  flex: 1;
+  min-width: 0;
+}
+.nline-cues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 2px 70px;
+}
+.cue {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.cue select {
+  max-width: 170px;
+  padding: 3px 6px;
+}
+.cue-icon {
+  color: var(--accent2);
+}
+.cue-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--muted);
+}
+.cue-num input {
+  width: 62px;
+  padding: 3px 5px;
+}
+.chip-file {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.linklike {
+  background: none;
+  border: 0;
+  color: var(--text);
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+.linklike.danger {
+  color: var(--red);
+}
+@media (max-width: 700px) {
+  .nline-cues {
+    margin-left: 0;
+  }
 }

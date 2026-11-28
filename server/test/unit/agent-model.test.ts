@@ -11,7 +11,7 @@ import type { JobContext } from '../../src/jobs.ts';
 const mock = path.join(path.dirname(fileURLToPath(import.meta.url)), '../fixtures/mock-agent.mjs');
 
 function fakeCtx(logs: string[]): JobContext {
-  return { job: {} as any, signal: new AbortController().signal, log: (_k, t) => logs.push(t), stage() {}, check() {} };
+  return { job: {} as any, signal: new AbortController().signal, log: (_k, t) => void logs.push(t), stage() {}, progress() {}, check() {} };
 }
 
 test('the model chosen in settings reaches the agent, and its model list is remembered', async () => {

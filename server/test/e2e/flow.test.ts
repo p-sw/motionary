@@ -57,6 +57,7 @@ test.before(async () => {
       MOTIONARY_DATA: path.join(tmp, 'data'),
       MOTIONARY_MOCK_AGENT: path.join(serverDir, 'test/fixtures/mock-agent.mjs'),
       MOTIONARY_OPUSCAR: lib,
+      MOTIONARY_TTS_FAKE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -112,7 +113,20 @@ test('analyze → library → create → revise → merge → revise', async () 
   assert.equal((await api('GET', '/techniques')).length, 3);
 
   // 2. Create a clip
-  let clip = await api('POST', '/clips', { title: '테스트 클립', script: '안녕하세요', techniqueIds: [techs[0].id, techs[1].id] });
+  const script = '[장면 1] 오늘은 우리 가족 커피 농장을 소개할게요.\n[장면 2] 해발 천육백 미터, 구름이 걸리는 언덕입니다.';
+  let clip = await api('POST', '/clips', { title: '테스트 클립', script, techniqueIds: [techs[0].id, techs[1].id] });
+
+  // The narration is recorded first; its length is the clip's length.
+  clip = await api('POST', `/clips/${clip.id}/narration`);
+  assert.equal(clip.narration.lines.length, 2);
+  assert.ok(clip.narration.lines[1].sceneStart);
+  const D = clip.narration.duration;
+  assert.ok(D > 3 && D < 10, `narration ${D}`);
+  clip = await api('PUT', `/clips/${clip.id}`, { sfx: [{ sound: 'builtin:pop', line: 1, offset: 0.1, volume: 1 }, { sound: 'nope', line: 0, offset: 0 }] });
+  assert.equal(clip.sfx.length, 1);
+  clip = await api('POST', `/clips/${clip.id}/narration`);
+  const mix = await fetch(`${base}/clips/${clip.id}/narration/audio`);
+  assert.equal(mix.status, 200);
   const photo = path.join(tmp, 'p.jpg');
   execFileSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=yellow:s=64x64', '-frames:v', '1', photo]);
   const pf = new FormData();
@@ -125,15 +139,21 @@ test('analyze → library → create → revise → merge → revise', async () 
   assert.equal(clip.status, 'ready');
   assert.equal(clip.versions.length, 1);
   assert.equal(clip.versions[0].segments.length, 2);
+  // The mock renders 3 s; Motionary holds the last frame out to the narration length.
+  assert.ok(Math.abs(clip.versions[0].duration - D) < 0.1, `v1 ${clip.versions[0].duration} vs ${D}`);
   const brief = fs.readFileSync(path.join(tmp, 'data/clips', clip.id, 'project/BRIEF.md'), 'utf8');
   assert.ok(brief.includes('바뀐 이름'));
+  assert.ok(brief.includes(`exactly ${D.toFixed(2)} s`));
+  assert.ok(brief.includes('구름이 걸리는 언덕입니다.'));
+  const timing = JSON.parse(fs.readFileSync(path.join(tmp, 'data/clips', clip.id, 'project/narration/narration.json'), 'utf8'));
+  assert.equal(timing.soundEffects.length, 1);
 
   // Revise with a time note
   clip = await api('POST', `/clips/${clip.id}/revise`, { notes: [{ start: 1.2, text: '글자를 더 크게' }] });
   await waitJob(clip.jobId);
   clip = await api('GET', `/clips/${clip.id}`);
   assert.equal(clip.versions.length, 2);
-  assert.ok(Math.abs(clip.versions[1].duration - 4) < 0.3);
+  assert.ok(Math.abs(clip.versions[1].duration - D) < 0.1);
   assert.ok(fs.existsSync(path.join(tmp, 'data/clips', clip.id, 'project/revisions/r01/NOTES.md')));
 
   // 3. Merge the clip twice with a crossfade
@@ -144,12 +164,13 @@ test('analyze → library → create → revise → merge → revise', async () 
   await waitJob(seq.jobId);
   seq = await api('GET', `/sequences/${seq.id}`);
   assert.equal(seq.versions.length, 1);
-  assert.ok(Math.abs(seq.versions[0].duration - 7.5) < 0.3, `duration ${seq.versions[0].duration}`);
+  assert.ok(Math.abs(seq.versions[0].duration - (2 * D - 0.5)) < 0.3, `duration ${seq.versions[0].duration}`);
+  const secondStart = seq.versions[0].layout[1].start;
 
   // Revise: one note inside the second item (routes to the clip), one on the edit.
   seq = await api('POST', `/sequences/${seq.id}/revise`, {
     notes: [
-      { start: 5, text: '색을 바꿔 주세요' },
+      { start: secondStart + 1.5, text: '색을 바꿔 주세요' },
       { start: 3.6, text: '전환을 부드럽게', scope: 'sequence' },
     ],
   });
@@ -158,6 +179,14 @@ test('analyze → library → create → revise → merge → revise', async () 
   assert.equal(seq.versions.length, 2);
   clip = await api('GET', `/clips/${clip.id}`);
   assert.equal(clip.versions.length, 3);
-  assert.equal(clip.versions[2].notes[0].start, 1.5); // 5 s merged → 1.5 s into the second item
+  assert.ok(Math.abs(clip.versions[2].notes[0].start - 1.5) < 0.01); // 1.5 s into the second item
   assert.ok(seq.transitions.every((t: any) => t.type === 'crossfade' && t.duration === 0.4));
+
+  // Sound only: re-lay narration and effects without the agent.
+  clip = await api('PUT', `/clips/${clip.id}`, { sfx: [] });
+  clip = await api('POST', `/clips/${clip.id}/remix`);
+  await waitJob(clip.jobId);
+  clip = await api('GET', `/clips/${clip.id}`);
+  assert.equal(clip.versions.length, 4);
+  assert.ok(Math.abs(clip.versions[3].duration - D) < 0.1);
 });

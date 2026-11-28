@@ -44,6 +44,72 @@ export interface Settings {
   maxScenes: number;
   /** ffmpeg scene-change threshold (0..1). */
   sceneThreshold: number;
+  tts: TtsSettings;
+}
+
+/**
+ * auto: Edge TTS, and macOS `say` when Edge can't be reached.
+ * elevenlabs: ElevenLabs with the API key below (falls back like auto if it fails).
+ */
+export type TtsEngine = 'auto' | 'edge' | 'say' | 'elevenlabs';
+
+export interface TtsSettings {
+  engine: TtsEngine;
+  /** Edge neural voice, e.g. ko-KR-SunHiNeural. */
+  edgeVoice: string;
+  /** edge-tts command; empty = find it ($LIB/.venv, PATH, python3 -m edge_tts). */
+  edgeCommand: string;
+  /** macOS voice name for `say`, e.g. Yuna. */
+  sayVoice: string;
+  /** ElevenLabs API key. GET /settings only returns a masked copy. */
+  elevenlabsApiKey: string;
+  elevenlabsVoiceId: string;
+  elevenlabsModel: string;
+  /** Speaking speed, 1 = normal. */
+  rate: number;
+  /** Pause between sentences, seconds. */
+  gap: number;
+  /** Pause where a [장면] marker starts a new scene, seconds. */
+  sceneGap: number;
+}
+
+export interface NarrationLine {
+  index: number;
+  text: string;
+  /** Seconds in the clip. */
+  start: number;
+  end: number;
+  /** True for the first line after a scene marker. */
+  sceneStart?: boolean;
+}
+
+/** The recorded narration of a clip's script. Its length is the clip's length. */
+export interface Narration {
+  /** Hash of the inputs (lines, engine, voice, speed, pauses); a different key means it is out of date. */
+  key: string;
+  /** Engine and voice that actually read it (after any fallback). */
+  engine: string;
+  voice: string;
+  duration: number;
+  lines: NarrationLine[];
+  createdAt: string;
+}
+
+/** A built-in sound effect (`builtin:<id>`) or a file the user added to the clip (`file:<name>`). */
+export interface SfxCue {
+  id: string;
+  sound: string;
+  /** Narration line the cue is tied to; null = `offset` is a time from the clip start. */
+  line: number | null;
+  /** Seconds after the line starts (or from the clip start). Can be negative. */
+  offset: number;
+  /** 0..2, 1 = as recorded. */
+  volume: number;
+}
+
+export interface SfxFile {
+  file: string;
+  name: string;
 }
 
 export const TECHNIQUE_CATEGORIES = [
@@ -140,9 +206,10 @@ export interface ClipVersion {
 export interface ClipSettings {
   aspect: '16:9' | '9:16' | '1:1' | '4:5';
   fps: number;
-  /** Target length in seconds; 0 = let the agent decide from the script. */
-  targetDuration: number;
+  /** Mix the narration into the clip. Off: it still sets the length and subtitle timing. */
   voice: boolean;
+  /** Voice for this clip (engine-specific id); empty = the one in Settings. */
+  narrator?: string;
   subtitles: boolean;
   music: boolean;
   language: string;
@@ -165,6 +232,9 @@ export interface Clip {
   techniqueIds: string[];
   baseStyle?: string | null;
   settings: ClipSettings;
+  narration?: Narration | null;
+  sfx?: SfxCue[];
+  sfxFiles?: SfxFile[];
   agent: AgentId;
   status: WorkStatus;
   error?: string;
@@ -242,6 +312,7 @@ export type JobType =
   | 'analyze'
   | 'clip.generate'
   | 'clip.revise'
+  | 'clip.remix'
   | 'sequence.render'
   | 'sequence.revise'
   | 'opuscar.setup'
