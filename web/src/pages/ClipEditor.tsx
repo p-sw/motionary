@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, useDebounced, useResource } from '../api.ts';
 import { AgentSelect, ErrorNote, Field, JobLog, StatusBadge, useAsync } from '../components/common.tsx';
-import TechniquePicker from '../components/TechniquePicker.tsx';
+import SegmentRows from '../components/SegmentRows.tsx';
 import VideoEditor from '../components/VideoEditor.tsx';
 import NarrationPanel from '../components/NarrationPanel.tsx';
 import { fmtTime } from '../../../shared/timeline.ts';
-import type { Clip, ClipSettings, TimeNote } from '../../../shared/types.ts';
+import { splitScript } from '../../../shared/narration.ts';
+import { clipSegments, segmentsScript, segmentTimes } from '../../../shared/segments.ts';
+import type { Clip, ClipSegment, ClipSettings, TimeNote } from '../../../shared/types.ts';
 
 interface Style {
   slug: string;
@@ -23,6 +25,8 @@ export default function ClipEditor() {
   const [viewN, setViewN] = useState<number | null>(null);
   const [notes, setNotes] = useState<TimeNote[]>([]);
   const lastVersions = useRef(-1);
+  /** Saves the rows as typed right now (the setup saves them a moment after typing). */
+  const saveRows = useRef<(() => Promise<void>) | null>(null);
   const { busy, error, run } = useAsync();
 
   // Load the draft notes once, and again whenever a new version lands (sent notes are cleared).
@@ -58,16 +62,19 @@ export default function ClipEditor() {
 
   const generate = () =>
     run(async () => {
+      await saveRows.current?.();
       setData(await api('POST', `/clips/${id}/generate`));
       setTab('log');
     });
   const remix = () =>
     run(async () => {
+      await saveRows.current?.();
       setData(await api('POST', `/clips/${id}/remix`));
       setTab('log');
     });
   const revise = (ready: TimeNote[]) =>
     run(async () => {
+      await saveRows.current?.();
       await api('PUT', `/clips/${id}`, { draftNotes: notes });
       setData(await api('POST', `/clips/${id}/revise`, { notes: ready }));
       setTab('log');
@@ -115,7 +122,7 @@ export default function ClipEditor() {
       {!latest ? (
         <div className="setup-layout">
           <div className="card">
-            <ClipSetup clip={clip} onPatch={patch} onClip={setData} disabled={working} />
+            <ClipSetup clip={clip} onPatch={patch} onClip={setData} disabled={working} saveRef={saveRows} />
             <div className="row gap end">
               <span className="muted small">영상 하나에 보통 30~60분 걸리고, 선택한 CLI 구독의 사용량을 씁니다.</span>
               <button className="btn primary big" disabled={working || busy} onClick={generate}>
@@ -138,12 +145,13 @@ export default function ClipEditor() {
               src={`/api/clips/${id}/video/${view!.n}`}
               duration={view!.duration}
               fps={clip.settings.fps}
+              techniqueChange
               segments={view!.segments.map((s) => ({ ...s, sub: s.techniques?.join(', ') }))}
               notes={isLatest ? notes : view!.notes}
               readOnly={!isLatest || working}
               onNotesChange={isLatest ? onNotes : () => {}}
               onSubmit={revise}
-              submitLabel={working ? '작업 중…' : 'AI에게 수정 요청'}
+              submitLabel={working ? '작업 중…' : '수정사항 적용'}
               busy={working || busy}
               onTime={tab === 'live' ? (t) => window.dispatchEvent(new CustomEvent('motionary-time', { detail: t })) : undefined}
             />
@@ -166,7 +174,7 @@ export default function ClipEditor() {
             {tab === 'log' && <JobLog jobId={clip.jobId} />}
             {tab === 'brief' && (
               <div>
-                <ClipSetup clip={clip} onPatch={patch} onClip={setData} disabled={working} compact />
+                <ClipSetup clip={clip} onPatch={patch} onClip={setData} disabled={working} saveRef={saveRows} compact />
                 <div className="row gap end">
                   <span className="muted small">효과음이나 목소리만 바꿨다면 AI 없이 몇 초 만에 새 버전을 만들 수 있어요.</span>
                   <button className="btn" disabled={working || busy} onClick={remix}>
@@ -229,79 +237,88 @@ function ClipSetup({
   onClip,
   disabled,
   compact,
+  saveRef,
 }: {
   clip: Clip;
   onPatch: (p: Partial<Clip>) => Promise<void>;
   onClip: (c: Clip) => void;
   disabled?: boolean;
   compact?: boolean;
+  saveRef?: React.MutableRefObject<(() => Promise<void>) | null>;
 }) {
   const { data: styles } = useResource<Style[]>('/opuscar/styles', ['settings']);
-  const [script, setScript] = useState(clip.script);
+  const [segs, setSegsState] = useState<ClipSegment[]>(() => clipSegments(clip));
+  const segsRef = useRef(segs);
   const [settings, setSettings] = useState<ClipSettings>(clip.settings);
-  const { error, run } = useAsync();
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const [rowError, setRowError] = useState<string | null>(null);
   useEffect(() => {
-    setScript(clip.script);
+    const s = clipSegments(clip);
+    segsRef.current = s;
+    setSegsState(s);
     setSettings(clip.settings);
     // Only when switching clips; local edits win while typing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clip.id]);
-  const saveScript = useDebounced((s: string) => onPatch({ script: s }), 700);
+  const saveSegs = useDebounced((s: ClipSegment[]) => onPatch({ segments: s }).catch((e) => setRowError(e.message)), 700);
+  const setSegs = (next: ClipSegment[] | ((cur: ClipSegment[]) => ClipSegment[])) => {
+    const v = typeof next === 'function' ? next(segsRef.current) : next;
+    segsRef.current = v;
+    setSegsState(v);
+    saveSegs(v);
+  };
+  const flush = async (s: ClipSegment[]) => {
+    await api('PUT', `/clips/${clip.id}`, { segments: s });
+  };
+  useEffect(() => {
+    if (!saveRef) return;
+    saveRef.current = () => api('PUT', `/clips/${clip.id}`, { segments: segsRef.current, settings: settingsRef.current });
+    return () => {
+      saveRef.current = null;
+    };
+  });
   const saveSettings = useDebounced((s: ClipSettings) => onPatch({ settings: s }), 500);
   const setS = (p: Partial<ClipSettings>) => {
     const next = { ...settings, ...p };
     setSettings(next);
     saveSettings(next);
   };
-  const upload = (files: FileList | null) => {
-    if (!files?.length) return;
-    const fd = new FormData();
-    for (const f of Array.from(files)) fd.append('files', f);
-    run(() => api('POST', `/clips/${clip.id}/photos`, fd));
-  };
+  const script = useMemo(() => segmentsScript(segs), [segs]);
+  // Row times from the recorded narration, while it still matches the rows.
+  const times = useMemo(() => {
+    const n = clip.narration;
+    if (!n) return null;
+    const lines = splitScript(script);
+    if (lines.length !== n.lines.length || lines.some((l, i) => l.text !== n.lines[i].text)) return null;
+    return segmentTimes(segs, n.lines);
+  }, [clip.narration, script, segs]);
+  const loose = clip.photos.filter((p) => !segs.some((g) => g.photos.includes(p.file)));
+
   return (
     <div className={`setup ${compact ? 'compact' : ''}`}>
-      <div className="setup-col">
-        <Field label="대본" hint="내레이션과 화면에 나올 문장. 장면 구분을 적어 두면 그대로 따릅니다.">
-          <textarea
-            rows={compact ? 8 : 14}
-            value={script}
-            disabled={disabled}
-            placeholder={'예)\n[장면 1] 오늘은 우리 가족 커피 농장을 소개할게요.\n[장면 2] 해발 1,600미터, 구름이 걸리는 언덕에서…'}
-            onChange={(e) => {
-              setScript(e.target.value);
-              saveScript(e.target.value);
-            }}
-          />
-        </Field>
-        <NarrationPanel clip={clip} script={script} narrator={settings.narrator ?? ''} onNarrator={(v) => setS({ narrator: v })} disabled={disabled} onClip={onClip} />
-        <Field label={`사진 (${clip.photos.length})`}>
-          <div
-            className="photos"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              if (!disabled) upload(e.dataTransfer.files);
-            }}
-          >
-            {clip.photos.map((p) => (
-              <div key={p.file} className="photo">
-                <img src={`/api/clips/${clip.id}/photos/${p.file}`} alt={p.name} />
-                {!disabled && (
-                  <button className="x" onClick={() => run(() => api('DELETE', `/clips/${clip.id}/photos/${p.file}`))}>
-                    ✕
-                  </button>
-                )}
-              </div>
-            ))}
+      <div className="setup-rows">
+        <div className="row gap">
+          <b className="nowrap">장면</b>
+          <span className="muted small">한 줄이 영상의 한 장면이에요. 사진은 클릭해서 고르거나, 복사한 이미지를 붙여넣거나(Ctrl/⌘+V), 끌어다 놓으세요.</span>
+        </div>
+        <SegmentRows clip={clip} segments={segs} onChange={setSegs} flush={flush} onClip={onClip} times={times} disabled={disabled} onError={setRowError} />
+        <ErrorNote text={rowError} />
+        {loose.length > 0 && (
+          <div className="muted small">
+            장면에 넣지 않은 사진 {loose.length}장도 AI에게 함께 전달돼요.{' '}
             {!disabled && (
-              <label className="photo add">
-                + 사진
-                <input type="file" accept="image/*" multiple hidden onChange={(e) => upload(e.target.files)} />
-              </label>
+              <button className="linklike" onClick={() => setSegs((cur) => cur.map((g, i) => (i === 0 ? { ...g, photos: [...g.photos, ...loose.map((p) => p.file)] } : g)))}>
+                1번 장면에 넣기
+              </button>
             )}
           </div>
-        </Field>
+        )}
+      </div>
+      <div className="setup-col">
+        <NarrationPanel clip={clip} script={script} narrator={settings.narrator ?? ''} onNarrator={(v) => setS({ narrator: v })} disabled={disabled} onClip={onClip} />
+      </div>
+      <div className="setup-col">
         <div className="settings-grid">
           <Field label="화면 비율">
             <select value={settings.aspect} disabled={disabled} onChange={(e) => setS({ aspect: e.target.value as any })}>
@@ -335,15 +352,7 @@ function ClipSetup({
             <input type="checkbox" checked={settings.music} disabled={disabled} onChange={(e) => setS({ music: e.target.checked })} /> 음악
           </label>
         </div>
-        <Field label="추가 연출 지시">
-          <textarea rows={3} value={settings.direction} disabled={disabled} placeholder="예: 따뜻한 톤, 마지막에 로고 크게" onChange={(e) => setS({ direction: e.target.value })} />
-        </Field>
-      </div>
-      <div className="setup-col">
-        <Field label={`기법 (${clip.techniqueIds.length})`} hint="고른 순서대로 AI에게 전달돼요">
-          <TechniquePicker value={clip.techniqueIds} disabled={disabled} onChange={(ids) => onPatch({ techniqueIds: ids })} />
-        </Field>
-        <Field label="바탕 스타일 (lemo-opuscar)" hint="선택하면 그 스타일의 STYLE.md 위에 기법을 얹어요">
+        <Field label="바탕 스타일 (lemo-opuscar)" hint="선택하면 그 스타일의 STYLE.md 위에 추출한 기법을 얹어요">
           <select value={clip.baseStyle ?? ''} disabled={disabled} onChange={(e) => onPatch({ baseStyle: e.target.value || null })}>
             <option value="">없음 (기법만으로)</option>
             {(styles ?? []).map((s) => (
@@ -354,8 +363,10 @@ function ClipSetup({
             ))}
           </select>
         </Field>
+        <Field label="추가 연출 지시">
+          <textarea rows={3} value={settings.direction} disabled={disabled} placeholder="예: 따뜻한 톤, 마지막에 로고 크게" onChange={(e) => setS({ direction: e.target.value })} />
+        </Field>
       </div>
-      <ErrorNote text={error} />
     </div>
   );
 }

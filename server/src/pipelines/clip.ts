@@ -7,10 +7,11 @@ import { dropSession, runAgentTask } from '../acp/agents.ts';
 import { frameAt, probe } from '../media/ffmpeg.ts';
 import { run } from '../proc.ts';
 import { libPath, opuscarStatus, styleExists } from '../opuscar.ts';
-import { clipBrief, clipInstructions, clipRevisionPrompt, clipStartPrompt, notesText, techniqueDoc, techniqueFiles } from '../prompts.ts';
+import { clipBrief, clipInstructions, clipRevisionPrompt, clipStartPrompt, notesText, techniqueDoc, techniqueFiles, type NoteTechniques } from '../prompts.ts';
 import { techniqueDir } from './analyze.ts';
 import { ensureNarration, muxClip, sfxUploadDir } from './narration.ts';
-import type { Clip, ClipSettings, ClipVersion, TimeNote, TimelineSegment } from '../../../shared/types.ts';
+import { clipSegments, segmentsScript, segmentsTechniques } from '../../../shared/segments.ts';
+import type { Clip, ClipSegment, ClipSettings, ClipVersion, TimeNote, TimelineSegment } from '../../../shared/types.ts';
 
 export const clipDir = (id: string) => path.join(dirs.clips, id);
 export const projectDir = (id: string) => path.join(clipDir(id), 'project');
@@ -53,19 +54,54 @@ export function createClip(input: Partial<Clip>): Clip {
   return db.clips.put(c);
 }
 
-export function addPhoto(clipId: string, tmpPath: string, originalName: string) {
+export function addPhoto(clipId: string, tmpPath: string, originalName: string, segmentId: string | null = null) {
   const ext = (path.extname(originalName) || '.jpg').toLowerCase();
   const c = db.clips.must(clipId);
   const file = `photo_${pad(c.photos.length + 1)}_${newId()}${ext}`;
   const dest = path.join(projectDir(clipId), 'assets', file);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.renameSync(tmpPath, dest);
-  return db.clips.update(clipId, (v) => v.photos.push({ file, name: originalName }));
+  return db.clips.update(clipId, (v) => {
+    // An older clip gets its rows the first time a photo goes into one.
+    if (segmentId && !v.segments?.length) setSegments(v, clipSegments(v));
+    v.photos.push({ file, name: originalName });
+    if (segmentId) {
+      const g = v.segments!.find((x) => x.id === segmentId);
+      if (g) g.photos.push(file);
+    }
+  });
+}
+
+/**
+ * Replaces the clip's rows (from the Create page) and rebuilds what depends on them:
+ * the narration script and the list of techniques. Unknown photos and techniques are dropped.
+ */
+export function setSegments(c: Clip, input: unknown[]) {
+  const photos = new Set(c.photos.map((p) => p.file));
+  const seen = new Set<string>();
+  const segs: ClipSegment[] = [];
+  for (const x of input.slice(0, 200) as any[]) {
+    let id = String(x?.id || '') || newId('g');
+    if (seen.has(id)) id = newId('g');
+    seen.add(id);
+    segs.push({
+      id,
+      photos: (Array.isArray(x?.photos) ? x.photos.map(String) : []).filter((f: string) => photos.has(f)),
+      script: String(x?.script ?? '').slice(0, 20000),
+      techniqueIds: (Array.isArray(x?.techniqueIds) ? x.techniqueIds.map(String) : []).filter((t: string) => db.techniques.get(t)),
+    });
+  }
+  c.segments = segs;
+  c.script = segmentsScript(segs);
+  c.techniqueIds = segmentsTechniques(segs);
 }
 
 export function removePhoto(clipId: string, file: string) {
   fs.rmSync(path.join(projectDir(clipId), 'assets', path.basename(file)), { force: true });
-  return db.clips.update(clipId, (v) => (v.photos = v.photos.filter((p) => p.file !== file)));
+  return db.clips.update(clipId, (v) => {
+    v.photos = v.photos.filter((p) => p.file !== file);
+    for (const g of v.segments ?? []) g.photos = g.photos.filter((f) => f !== file);
+  });
 }
 
 export function addSfxFile(clipId: string, tmpPath: string, originalName: string) {
@@ -136,7 +172,7 @@ export function reviseClip(clipId: string, notes: TimeNote[], opts: { onDone?: (
   const c = db.clips.must(clipId);
   assertIdle(c);
   if (!c.versions.length) throw Object.assign(new Error('아직 만들어진 영상이 없습니다'), { status: 400 });
-  const clean = notes.filter((n) => n.text?.trim());
+  const clean = notes.filter((n) => n.text?.trim() || n.techniqueIds?.length);
   if (!clean.length) throw Object.assign(new Error('수정 내용이 없습니다'), { status: 400 });
   const job = enqueue('clip.revise', `클립 수정: ${c.title}`, clipId, async (ctx) => {
     try {
@@ -306,7 +342,8 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
         stills.push(f);
       } catch {}
     }
-    const text = notesText(notes);
+    const techs = writeNoteTechniques(notes, dir, rdir);
+    const text = notesText(notes, techs);
     fs.writeFileSync(path.join(rdir, 'NOTES.md'), `# Revision ${round}\n\n${text}\n`);
     fs.appendFileSync(path.join(dir, 'REVISIONS.md'), `\n## Round ${round} (v${pad(last.n)} → next)\n\n${text}\n`);
     // Keep the narration and brief current in case the user edited the script or settings.
@@ -317,7 +354,7 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
     await runAgentTask(ctx, {
       agentId: c.agent,
       cwd: dir,
-      prompt: clipRevisionPrompt(round, notes, path.relative(dir, rdir)),
+      prompt: clipRevisionPrompt(round, notes, path.relative(dir, rdir), techs),
       sessionKey: `clip:${clipId}`,
       resumeSessionId: c.agentSessionId,
       images: stills.slice(0, 12),
@@ -332,6 +369,30 @@ export async function revise(ctx: JobContext, clipId: string, notes: TimeNote[])
     });
     throw e;
   }
+}
+
+/** Writes the techniques picked with "추출변경" into the revision folder, for the agent to read. */
+function writeNoteTechniques(notes: TimeNote[], dir: string, rdir: string): NoteTechniques {
+  const out: NoteTechniques = {};
+  const tdir = path.join(rdir, 'techniques');
+  let k = 0;
+  for (const n of notes) {
+    for (const id of n.techniqueIds ?? []) {
+      const t = db.techniques.get(id);
+      if (!t) continue;
+      fs.mkdirSync(tdir, { recursive: true });
+      const base = techniqueFiles([t])[0].path.replace(/^techniques\/\d+-/, `${String(++k).padStart(2, '0')}-`);
+      let ref: string | undefined;
+      const thumb = path.join(techniqueDir(t.id), 'thumb.jpg');
+      if (fs.existsSync(thumb)) {
+        ref = path.relative(dir, path.join(tdir, base.replace(/\.md$/, '.jpg')));
+        fs.copyFileSync(thumb, path.join(dir, ref));
+      }
+      fs.writeFileSync(path.join(tdir, base), techniqueDoc(t, ref));
+      (out[n.id] ??= []).push({ path: path.relative(dir, path.join(tdir, base)), name: t.name });
+    }
+  }
+  return out;
 }
 
 export function deleteClip(id: string) {
